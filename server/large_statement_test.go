@@ -56,6 +56,6 @@ func TestServerReceivesLargeStatementsIntact(t *testing.T) {
 		query := "SELECT '" + strings.Repeat("x", size) + "'"
 		_, err := conn.Execute(query)
 		require.NoError(t, err, "a statement of %d bytes", len(query))
-		require.True(t, query == <-handler.queries, "a statement of %d bytes reached the handler changed", len(query))
+		require.Equal(t, query, <-handler.queries, "a statement of %d bytes reached the handler changed", len(query))
 	}
 }

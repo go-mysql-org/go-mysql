@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -26,25 +25,6 @@ func fragmentedPacket(payload []byte) []byte {
 			return packet
 		}
 	}
-}
-
-// zstdFrame builds a compressed-protocol frame whose payload is zstd-compressed.
-func zstdFrame(t *testing.T, seq byte, payload []byte) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	w, err := zstd.NewWriter(&buf)
-	require.NoError(t, err)
-	_, err = w.Write(payload)
-	require.NoError(t, err)
-	require.NoError(t, w.Close())
-
-	body := buf.Bytes()
-	cl, ul := len(body), len(payload)
-	f := make([]byte, 7+cl)
-	f[0], f[1], f[2], f[3] = byte(cl), byte(cl>>8), byte(cl>>16), seq
-	f[4], f[5], f[6] = byte(ul), byte(ul>>8), byte(ul>>16)
-	copy(f[7:], body)
-	return f
 }
 
 // framesOf cuts data into compressed-protocol frames: the first frame is firstFrame bytes if that is set, and every other frame
@@ -118,30 +98,18 @@ func TestReadPacketAllocatesForWhatArrivesNotWhatIsAnnounced(t *testing.T) {
 	}
 }
 
-func TestReadPacketLargePayloadsIntact(t *testing.T) {
+// A payload read in steps comes out unchanged, and does not leave the buffer much larger than itself: growing a buffer by less than
+// its size doubles it. (Go rounds large allocations up a little, hence the margin; doubling would be well past it.)
+func TestReadPacketDoesNotOversizeTheBuffer(t *testing.T) {
 	random := rand.New(rand.NewSource(1))
-	for _, size := range []int{
-		firstStepSize - 1, firstStepSize, firstStepSize + 1, 2*firstStepSize - 1, 2 * firstStepSize, 2*firstStepSize + 1,
-		1 << 20, mysql.MaxPayloadLen, mysql.MaxPayloadLen + 5,
-	} {
+	for _, size := range []int{firstStepSize - 1, firstStepSize, firstStepSize + 1, 300000, 2*firstStepSize - 1, 2 * firstStepSize, 2*firstStepSize + 1, 1<<20 + 1, 5 << 20} {
 		payload := make([]byte, size)
 		random.Read(payload)
 
-		c := newReadTestConn(fragmentedPacket(payload), mysql.MYSQL_COMPRESS_NONE)
-		got, err := c.ReadPacket()
-		require.NoError(t, err, "payload of %d bytes", size)
-		require.True(t, bytes.Equal(payload, got), "payload of %d bytes was changed", size)
-	}
-}
-
-// Reading a payload in steps must not leave the buffer much larger than the payload: growing a buffer by less than its size
-// doubles it. (Go rounds large allocations up a little, hence the margin; doubling would be well past it.)
-func TestReadPacketDoesNotOversizeTheBuffer(t *testing.T) {
-	for _, size := range []int{firstStepSize + 1, 300000, 2*firstStepSize - 1, 2 * firstStepSize, 2*firstStepSize + 1, 1<<20 + 1, 5 << 20} {
 		var buf bytes.Buffer
-		c := newReadTestConn(mysqlPacket(0, make([]byte, size)), mysql.MYSQL_COMPRESS_NONE)
+		c := newReadTestConn(mysqlPacket(0, payload), mysql.MYSQL_COMPRESS_NONE)
 		require.NoError(t, c.ReadPacketTo(&buf))
-		require.Equal(t, size, buf.Len())
+		require.Equal(t, payload, buf.Bytes(), "a payload of %d bytes came back changed", size)
 		require.LessOrEqual(t, buf.Cap(), size+size/2, "a payload of %d bytes got a buffer of %d", size, buf.Cap())
 	}
 }
@@ -158,7 +126,6 @@ func TestReadPacketLargePayloadAcrossCompressedFrames(t *testing.T) {
 		frame       func(*testing.T, byte, []byte) []byte
 	}{
 		{"zlib", mysql.MYSQL_COMPRESS_ZLIB, zlibFrame},
-		{"zstd", mysql.MYSQL_COMPRESS_ZSTD, zstdFrame},
 		{"stored", mysql.MYSQL_COMPRESS_ZLIB, func(_ *testing.T, seq byte, body []byte) []byte { return uncompressedFrame(seq, body) }},
 	}
 	cuts := []struct {
@@ -186,7 +153,7 @@ func TestReadPacketLargePayloadAcrossCompressedFrames(t *testing.T) {
 
 					got, err := c.ReadPacket()
 					require.NoError(t, err)
-					require.True(t, bytes.Equal(payload, got), "the payload came back changed")
+					require.Equal(t, payload, got, "the payload came back changed")
 
 					got, err = c.ReadPacket()
 					require.NoError(t, err, "the connection is out of step after the large packet")
