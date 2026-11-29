@@ -76,6 +76,9 @@ func (s *Server) NewCustomizedConn(conn net.Conn, authHandler AuthenticationHand
 	} else {
 		packetConn = packet.NewConn(conn)
 	}
+	// Before handshake(): the handshake response is client-supplied too, and read
+	// before the peer has proved anything.
+	packetConn.MaxAllowedPacket = s.MaxAllowedPacket
 
 	c := &Conn{
 		Conn:         packetConn,
@@ -112,6 +115,10 @@ func (c *Conn) handshake() error {
 
 	if err := c.readHandshakeResponse(); err != nil {
 		err = c.accessDeniedError(err)
+		if errors.Is(err, packet.ErrPacketTooLarge) {
+			// Report an oversized handshake response the way MySQL does.
+			err = mysql.NewDefaultError(mysql.ER_NET_PACKET_TOO_LARGE)
+		}
 		c.authHandler.OnAuthFailure(c, err)
 		_ = c.writeError(err)
 		return err

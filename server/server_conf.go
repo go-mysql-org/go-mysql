@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/packet"
 )
 
 // userConfigurableServerCapabilities lists handshake flags that may be toggled
@@ -48,6 +49,13 @@ type Server struct {
 	authProvider      AuthenticationProvider
 	initialStatus     atomic.Uint32 // SERVER_STATUS_* flags of a new connection (see SetInitialStatus)
 	cursorsDisabled   atomic.Bool   // see SetCursorsEnabled
+
+	// MaxAllowedPacket bounds the payload of a single inbound packet, as MySQL's
+	// max_allowed_packet does: a client over it gets ER_NET_PACKET_TOO_LARGE and
+	// is disconnected. It also bounds each prepared-statement parameter's
+	// COM_STMT_SEND_LONG_DATA, as in MySQL. Assign it during setup; it is read
+	// without synchronisation, and 0 or less means unlimited.
+	MaxAllowedPacket int
 }
 
 // NewDefaultServer: New mysql server with default settings.
@@ -57,6 +65,9 @@ type Server struct {
 // non-TLS connection). By default, it will verify the client certificate if present. You can enable TLS support on
 // the client side without providing a client-side certificate. So only when you need the server to verify client
 // identity for maximum security, you need to set a signed certificate for the client.
+//
+// Inbound packets are limited to packet.DefaultMaxAllowedPacket; raise
+// MaxAllowedPacket if clients legitimately send larger payloads.
 func NewDefaultServer() *Server {
 	caPem, caKey := generateCA()
 	certPem, keyPem := generateAndSignRSACerts(caPem, caKey)
@@ -76,6 +87,7 @@ func NewDefaultServer() *Server {
 		tlsConfig:         tlsConf,
 		cacheShaPassword:  new(sync.Map),
 		authProvider:      &DefaultAuthenticationProvider{},
+		MaxAllowedPacket:  packet.DefaultMaxAllowedPacket,
 	}
 }
 
@@ -130,6 +142,7 @@ func NewServerWithAuth(serverVersion string, collationID uint8, defaultAuthMetho
 		tlsConfig:         tlsConfig,
 		cacheShaPassword:  new(sync.Map),
 		authProvider:      authProvider,
+		MaxAllowedPacket:  packet.DefaultMaxAllowedPacket,
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"log"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/packet"
 	"github.com/go-mysql-org/go-mysql/replication"
 	"github.com/go-mysql-org/go-mysql/stmt"
 	"github.com/go-mysql-org/go-mysql/utils"
@@ -66,6 +67,13 @@ func (c *Conn) HandleCommand() error {
 
 	data, err := c.ReadPacket()
 	if err != nil {
+		// As MySQL does: report the oversized command, then close, since the
+		// undrained payload leaves the stream desynced anyway.
+		if errors.Is(err, packet.ErrPacketTooLarge) {
+			if writeErr := c.writeError(mysql.NewDefaultError(mysql.ER_NET_PACKET_TOO_LARGE)); writeErr == nil {
+				_ = c.Flush()
+			}
+		}
 		c.Close()
 		c.Conn = nil
 		return err

@@ -10,17 +10,26 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/compress"
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/stretchr/testify/require"
 )
 
 // newReadTestConn builds a Conn whose read side is fed from the given raw bytes,
 // simulating frames as they would arrive from a MySQL server. No net.Conn is
 // needed because readTimeout is 0, so SetReadDeadline is never called.
 func newReadTestConn(stream []byte, compression uint8) *Conn {
+	c, _ := newReadTestConnReader(stream, compression)
+	return c
+}
+
+// newReadTestConnReader also returns the reader, so a test can assert how much
+// of the stream was consumed.
+func newReadTestConnReader(stream []byte, compression uint8) (*Conn, *bytes.Reader) {
+	r := bytes.NewReader(stream)
 	c := new(Conn)
-	c.reader = bytes.NewReader(stream)
+	c.reader = r
 	c.copyNBuf = make([]byte, DefaultBufferSize)
 	c.Compression = compression
-	return c
+	return c, r
 }
 
 // mysqlPacket builds a single MySQL protocol packet (4-byte header + payload).
@@ -523,4 +532,85 @@ func TestCompressedReadThenWriteSequence(t *testing.T) {
 	if len(frames) != 1 || frames[0].seq != 3 || frames[0].payload[3] != 3 {
 		t.Fatalf("next frame/packet sequence = %d/%d, want 3/3", frames[0].seq, frames[0].payload[3])
 	}
+}
+
+// fullLengthPacketPlus builds a MaxPayloadLen packet plus the shorter
+// continuation that terminates it: the only shape that exercises reassembly.
+func fullLengthPacketPlus(tail []byte) []byte {
+	stream := make([]byte, 0, 4+mysql.MaxPayloadLen+4+len(tail))
+	stream = append(stream, 0xff, 0xff, 0xff, 0) // MaxPayloadLen, sequence 0
+	stream = append(stream, bytes.Repeat([]byte("a"), mysql.MaxPayloadLen)...)
+	stream = append(stream, mysqlPacket(1, tail)...)
+	return stream
+}
+
+// TestReadPacketRefusesOversizedPacketWithoutReadingIt pins the ordering that
+// makes the limit worth having: checked before the payload is read or the buffer
+// grown, so refusing costs a header. Enforced after reassembly it would not.
+func TestReadPacketRefusesOversizedPacketWithoutReadingIt(t *testing.T) {
+	const payloadLen = 4096
+	c, r := newReadTestConnReader(mysqlPacket(0, bytes.Repeat([]byte("x"), payloadLen)), mysql.MYSQL_COMPRESS_NONE)
+	c.MaxAllowedPacket = 64
+
+	_, err := c.ReadPacket()
+	require.ErrorIs(t, err, ErrPacketTooLarge)
+	require.ErrorContains(t, err, "4096 bytes declared, limit 64")
+	require.Equal(t, payloadLen, r.Len(), "payload bytes were consumed; want the payload left unread")
+}
+
+// TestReadPacketRefusesOversizedContinuation covers what a per-packet check
+// cannot catch: each continuation is legal on its own, since a 3-byte length
+// cannot exceed MaxPayloadLen, so only their sum bounds the payload.
+func TestReadPacketRefusesOversizedContinuation(t *testing.T) {
+	const tailLen = 512
+	stream := fullLengthPacketPlus(bytes.Repeat([]byte("b"), tailLen))
+
+	c, r := newReadTestConnReader(stream, mysql.MYSQL_COMPRESS_NONE)
+	// The first packet fits on its own; the pair does not.
+	c.MaxAllowedPacket = mysql.MaxPayloadLen + 128
+
+	_, err := c.ReadPacket()
+	require.ErrorIs(t, err, ErrPacketTooLarge)
+	require.ErrorContains(t, err, fmt.Sprintf("%d bytes declared", mysql.MaxPayloadLen+tailLen))
+	require.Equal(t, tailLen, r.Len(), "continuation payload bytes were consumed; want them left unread")
+}
+
+// TestReadPacketMultiPacketPayloadWithinLimit guards the loop rewrite: a payload
+// spanning a continuation reassembles, and exactly MaxAllowedPacket is accepted.
+func TestReadPacketMultiPacketPayloadWithinLimit(t *testing.T) {
+	tail := []byte("tail")
+	c := newReadTestConn(fullLengthPacketPlus(tail), mysql.MYSQL_COMPRESS_NONE)
+	c.MaxAllowedPacket = mysql.MaxPayloadLen + len(tail)
+
+	got, err := c.ReadPacket()
+	require.NoError(t, err)
+	// Lengths, not require.Len, so a failure does not dump 16MiB.
+	require.Equal(t, mysql.MaxPayloadLen+len(tail), len(got))
+	require.Equal(t, tail, got[mysql.MaxPayloadLen:], "continuation payload")
+	require.Equal(t, uint8(2), c.Sequence, "both packets should be accounted for")
+}
+
+// TestReadPacketUnlimitedByDefault keeps the limit opt-in at the packet layer.
+func TestReadPacketUnlimitedByDefault(t *testing.T) {
+	payload := bytes.Repeat([]byte("z"), 4096)
+	c := newReadTestConn(mysqlPacket(0, payload), mysql.MYSQL_COMPRESS_NONE)
+	require.Zero(t, c.MaxAllowedPacket, "a Conn should start unlimited")
+
+	got, err := c.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
+}
+
+// TestPacketTooLargeIsBadConn covers the connection-reuse contract: the stream
+// is desynced, so callers must discard the connection, which they decide on
+// ErrBadConn. Both spellings are checked because ErrorEqual walks Cause while
+// errors.Is walks Unwrap.
+func TestPacketTooLargeIsBadConn(t *testing.T) {
+	c := newReadTestConn(mysqlPacket(0, bytes.Repeat([]byte("x"), 512)), mysql.MYSQL_COMPRESS_NONE)
+	c.MaxAllowedPacket = 16
+
+	_, err := c.ReadPacket()
+	require.Error(t, err)
+	require.True(t, mysql.ErrorEqual(err, mysql.ErrBadConn), "mysql.ErrorEqual should see ErrBadConn in %v", err)
+	require.ErrorIs(t, err, mysql.ErrBadConn)
 }

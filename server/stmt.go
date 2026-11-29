@@ -35,6 +35,11 @@ type Stmt struct {
 	// since the last execution. COM_STMT_EXECUTE carries no inline value for them.
 	longData [][]byte
 
+	// longDataErr is set when a parameter's long data exceeds
+	// MaxAllowedPacket. As in MySQL, every COM_STMT_EXECUTE then fails with it
+	// until COM_STMT_RESET.
+	longDataErr error
+
 	// cursor holds the result set of an execution that asked for a read-only
 	// cursor. COM_STMT_FETCH sends its rows in batches and drains RowDatas.
 	cursor *mysql.Resultset
@@ -58,6 +63,15 @@ func (s *Stmt) ResetParams() {
 // cursorsEnabled reports whether cursors are enabled; true without a Server.
 func (c *Conn) cursorsEnabled() bool {
 	return c.serverConf == nil || c.serverConf.CursorsEnabled()
+}
+
+// maxAllowedPacket is the server's MaxAllowedPacket; 0 (unlimited) without a
+// Server.
+func (c *Conn) maxAllowedPacket() int {
+	if c.serverConf == nil {
+		return 0
+	}
+	return c.serverConf.MaxAllowedPacket
 }
 
 func (c *Conn) writePrepare(s *Stmt) error {
@@ -147,6 +161,10 @@ func (c *Conn) handleStmtExecute(data []byte) (any, error) {
 	// outcome, including a rejected flag, as in MySQL; the bound types
 	// persist.
 	defer s.ResetParams()
+
+	if s.longDataErr != nil {
+		return nil, s.longDataErr
+	}
 
 	flag := data[pos]
 	pos++
@@ -439,12 +457,20 @@ func (c *Conn) handleStmtSendLongData(data []byte) error {
 	}
 
 	paramID := binary.LittleEndian.Uint16(data[4:6])
-	if paramID >= uint16(s.Params) {
+	if paramID >= uint16(s.Params) || s.longDataErr != nil {
 		return nil
 	}
 
 	if s.longData == nil {
 		s.longData = make([][]byte, s.Params)
+	}
+	// MySQL bounds each parameter's long data by max_allowed_packet; past it
+	// the long data is discarded and the error waits for COM_STMT_EXECUTE.
+	if limit := c.maxAllowedPacket(); limit > 0 && len(s.longData[paramID])+len(data)-6 > limit {
+		s.ResetParams()
+		s.longDataErr = mysql.NewError(mysql.ER_UNKNOWN_ERROR,
+			"Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes")
+		return nil
 	}
 	// append copies defensively: the value outlives this packet, which
 	// belongs to the caller. A non-nil empty slice still marks the parameter
@@ -471,6 +497,7 @@ func (c *Conn) handleStmtReset(data []byte) (*mysql.Result, error) {
 	}
 
 	s.ResetParams()
+	s.longDataErr = nil
 	c.resetCursor(s)
 
 	return mysql.NewResultReserveResultset(0), nil

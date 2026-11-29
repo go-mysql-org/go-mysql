@@ -478,6 +478,50 @@ func TestResetStmtsReportsCloseErrors(t *testing.T) {
 	require.Empty(t, c.stmts, "statements are deallocated even when a close fails")
 }
 
+func longDataPacket(param byte, chunk string) []byte {
+	return append([]byte{mysql.COM_STMT_SEND_LONG_DATA, 1, 0, 0, 0, param, 0}, chunk...)
+}
+
+func TestStmtLongDataMaxAllowedPacket(t *testing.T) {
+	h := &recordingStmtHandler{params: 2}
+	c := newStmtTestConn(h)
+	c.serverConf = &Server{MaxAllowedPacket: 4}
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "INSERT INTO t VALUES (?, ?)"...))
+	types := []byte{mysql.MYSQL_TYPE_BLOB, 0, mysql.MYSQL_TYPE_BLOB, 0}
+
+	// The bound is per parameter and inclusive.
+	c.dispatch(longDataPacket(0, "ab"))
+	c.dispatch(longDataPacket(0, "cd"))
+	c.dispatch(longDataPacket(1, "efgh"))
+	_, err := c.handleStmtExecute(executePacket([]byte{0}, types, nil))
+	require.NoError(t, err)
+
+	// One byte past it fails every execution, and later long data is
+	// ignored, until COM_STMT_RESET.
+	c.dispatch(longDataPacket(0, "abc"))
+	c.dispatch(longDataPacket(0, "de"))
+	require.Nil(t, c.stmts[1].longData)
+	for range 2 {
+		_, err = c.handleStmtExecute(executePacket([]byte{0}, types, []byte{1, 'x', 1, 'y'}))
+		var myErr *mysql.MyError
+		require.ErrorAs(t, err, &myErr)
+		require.Equal(t, uint16(mysql.ER_UNKNOWN_ERROR), myErr.Code)
+		require.Contains(t, myErr.Message, "'max_allowed_packet'")
+	}
+	c.dispatch(longDataPacket(1, "z"))
+	require.Nil(t, c.stmts[1].longData)
+
+	_, err = c.handleStmtReset([]byte{1, 0, 0, 0})
+	require.NoError(t, err)
+	_, err = c.handleStmtExecute(executePacket([]byte{0}, types, []byte{1, 'x', 1, 'y'}))
+	require.NoError(t, err)
+
+	require.Equal(t, [][]any{
+		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("abcd")}, mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("efgh")}},
+		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("x")}, mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("y")}},
+	}, h.args)
+}
+
 // Clients only send the parameter types (new-params-bound = 1) when they change,
 // so later executions must decode their values with the previously sent types.
 func TestHandleStmtExecuteReusesParamTypes(t *testing.T) {
