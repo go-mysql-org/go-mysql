@@ -2,9 +2,10 @@ package server
 
 import (
 	"encoding/binary"
-	"errors"
+	stderrors "errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 
@@ -189,14 +190,292 @@ func TestBindStmtArgsTypedBytes(t *testing.T) {
 	}
 }
 
+// recordingStmtHandler records the arguments of every COM_STMT_EXECUTE and the
+// contexts passed to HandleStmtClose.
 type recordingStmtHandler struct {
 	EmptyHandler
-	args [][]any
+	params   int
+	args     [][]any
+	err      error
+	closeErr error
+	closed   []any
+	nextCtx  int
+}
+
+func (h *recordingStmtHandler) HandleStmtPrepare(query string) (int, int, any, error) {
+	h.nextCtx++
+	return h.params, 0, h.nextCtx, nil
 }
 
 func (h *recordingStmtHandler) HandleStmtExecute(context any, query string, args []any) (*mysql.Result, error) {
-	h.args = append(h.args, append([]any(nil), args...))
-	return nil, nil
+	h.args = append(h.args, slices.Clone(args))
+	return nil, h.err
+}
+
+func (h *recordingStmtHandler) HandleStmtClose(context any) error {
+	h.closed = append(h.closed, context)
+	return h.closeErr
+}
+
+func newStmtTestConn(h Handler) *Conn {
+	return &Conn{h: h, stmts: make(map[uint32]*Stmt)}
+}
+
+// executePacket builds a COM_STMT_EXECUTE payload (without the command byte)
+// for statement 1.
+func executePacket(nullBitmap []byte, types []byte, values []byte) []byte {
+	data := []byte{1, 0, 0, 0, mysql.CURSOR_TYPE_NO_CURSOR, 1, 0, 0, 0}
+	data = append(data, nullBitmap...)
+	if types != nil {
+		data = append(data, 1)
+		data = append(data, types...)
+	} else {
+		data = append(data, 0)
+	}
+	return append(data, values...)
+}
+
+func TestStmtExecuteReusesBoundTypes(t *testing.T) {
+	h := &recordingStmtHandler{params: 2}
+	c := newStmtTestConn(h)
+	require.IsType(t, &Stmt{}, c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT ?, ?"...)))
+
+	types := []byte{mysql.MYSQL_TYPE_LONG, 0, mysql.MYSQL_TYPE_VAR_STRING, 0}
+	pkt := executePacket([]byte{0}, types, []byte{7, 0, 0, 0, 2, 'a', 'b'})
+	_, err := c.handleStmtExecute(pkt)
+	require.NoError(t, err)
+	// The server keeps the types, not the packet holding them.
+	pkt[11] = mysql.MYSQL_TYPE_TINY
+
+	// Flag 0: the types are not resent, the values are.
+	_, err = c.handleStmtExecute(executePacket([]byte{0}, nil, []byte{8, 0, 0, 0, 1, 'c'}))
+	require.NoError(t, err)
+
+	// Flag 0 with the second parameter NULL.
+	_, err = c.handleStmtExecute(executePacket([]byte{0x02}, nil, []byte{9, 0, 0, 0}))
+	require.NoError(t, err)
+
+	require.Equal(t, [][]any{
+		{int32(7), mysql.TypedBytes{Type: mysql.MYSQL_TYPE_VAR_STRING, Bytes: []byte("ab")}},
+		{int32(8), mysql.TypedBytes{Type: mysql.MYSQL_TYPE_VAR_STRING, Bytes: []byte("c")}},
+		{int32(9), nil},
+	}, h.args)
+}
+
+func TestStmtExecuteWithoutBoundTypes(t *testing.T) {
+	h := &recordingStmtHandler{params: 1}
+	c := newStmtTestConn(h)
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT ?"...))
+
+	// Every parameter NULL: no types are needed (go-mysql's own client sends
+	// this).
+	_, err := c.handleStmtExecute(executePacket([]byte{0x01}, nil, nil))
+	require.NoError(t, err)
+	require.Equal(t, [][]any{{nil}}, h.args)
+
+	// A value with no type ever bound cannot be decoded: MySQL answers
+	// ER_WRONG_ARGUMENTS for an inline value and ER_MALFORMED_PACKET for long
+	// data.
+	_, err = c.handleStmtExecute(executePacket([]byte{0}, nil, []byte{1}))
+	var myErr *mysql.MyError
+	require.ErrorAs(t, err, &myErr)
+	require.Equal(t, uint16(mysql.ER_WRONG_ARGUMENTS), myErr.Code)
+
+	c.dispatch(append([]byte{mysql.COM_STMT_SEND_LONG_DATA}, 1, 0, 0, 0, 0, 0, 'x'))
+	_, err = c.handleStmtExecute(executePacket([]byte{0}, nil, nil))
+	require.ErrorAs(t, err, &myErr)
+	require.Equal(t, uint16(mysql.ER_MALFORMED_PACKET), myErr.Code)
+	require.Equal(t, [][]any{{nil}}, h.args, "no execution reaches the handler without types")
+}
+
+func TestStmtExecuteRejectedFlagConsumesLongData(t *testing.T) {
+	h := &recordingStmtHandler{params: 1}
+	c := newStmtTestConn(h)
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT ?"...))
+
+	c.dispatch(append([]byte{mysql.COM_STMT_SEND_LONG_DATA}, 1, 0, 0, 0, 0, 0, 'x'))
+	types := []byte{mysql.MYSQL_TYPE_VAR_STRING, 0}
+	pkt := executePacket([]byte{0}, types, nil)
+	pkt[4] = mysql.CURSOR_TYPE_FOR_UPDATE
+	_, err := c.handleStmtExecute(pkt)
+	require.Error(t, err)
+
+	// The rejected execution consumed the long data, so this one binds its
+	// own inline value.
+	_, err = c.handleStmtExecute(executePacket([]byte{0}, types, []byte{1, 'y'}))
+	require.NoError(t, err)
+	require.Equal(t, [][]any{{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_VAR_STRING, Bytes: []byte("y")}}}, h.args)
+}
+
+func TestStmtExecuteLongData(t *testing.T) {
+	h := &recordingStmtHandler{params: 2}
+	c := newStmtTestConn(h)
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "INSERT INTO t VALUES (?, ?)"...))
+
+	pkt := []byte{mysql.COM_STMT_SEND_LONG_DATA, 1, 0, 0, 0, 0, 0, 'x', 'y'}
+	require.Equal(t, noResponse{}, c.dispatch(pkt))
+	// The server keeps the value, not the packet holding it.
+	pkt[7] = 'Z'
+	c.dispatch(append([]byte{mysql.COM_STMT_SEND_LONG_DATA}, 1, 0, 0, 0, 0, 0, 'z'))
+
+	// Parameter 0 has long data, so only parameter 1's value is in the
+	// packet, and parameter 0's NULL bit is ignored.
+	types := []byte{mysql.MYSQL_TYPE_BLOB, 0, mysql.MYSQL_TYPE_TINY, 0}
+	_, err := c.handleStmtExecute(executePacket([]byte{0x01}, types, []byte{5}))
+	require.NoError(t, err)
+
+	// Long data is consumed by the execution.
+	_, err = c.handleStmtExecute(executePacket([]byte{0}, nil, []byte{1, 'q', 6}))
+	require.NoError(t, err)
+
+	require.Equal(t, [][]any{
+		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("xyz")}, int8(5)},
+		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("q")}, int8(6)},
+	}, h.args)
+}
+
+func TestStmtExecuteErrorKeepsCode(t *testing.T) {
+	h := &recordingStmtHandler{err: mysql.NewError(mysql.ER_DUP_ENTRY, "Duplicate entry '1' for key 'PRIMARY'")}
+	clientConn := &mockconn.MockConn{}
+	c := newStmtTestConn(h)
+	c.Conn = packet.NewConn(clientConn)
+	c.SetCapability(mysql.CLIENT_PROTOCOL_41)
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "INSERT INTO t VALUES (1)"...))
+	clientConn.WriteBuffered = nil
+
+	v := c.dispatch(append([]byte{mysql.COM_STMT_EXECUTE}, executePacket(nil, nil, nil)[:9]...))
+	require.NoError(t, c.WriteValue(v))
+	require.NoError(t, c.Flush())
+	payload := clientConn.WriteBuffered[4:]
+	require.Equal(t, mysql.ERR_HEADER, payload[0])
+	require.Equal(t, uint16(mysql.ER_DUP_ENTRY), uint16(payload[1])|uint16(payload[2])<<8)
+	require.Equal(t, "#23000", string(payload[3:9]))
+}
+
+func TestResetStmts(t *testing.T) {
+	h := &recordingStmtHandler{}
+	c := newStmtTestConn(h)
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT 1"...))
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT 2"...))
+
+	require.NoError(t, c.ResetStmts())
+	require.ElementsMatch(t, []any{1, 2}, h.closed)
+	require.Empty(t, c.stmts)
+
+	_, err := c.handleStmtExecute([]byte{1, 0, 0, 0, 0, 1, 0, 0, 0})
+	require.ErrorContains(t, err, "Unknown prepared statement handler (1)")
+}
+
+func TestStmtSendLongDataEmptyChunk(t *testing.T) {
+	h := &recordingStmtHandler{params: 2}
+	c := newStmtTestConn(h)
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "INSERT INTO t VALUES (?, ?)"...))
+
+	// An empty chunk still marks parameter 0 as sent through long data, so
+	// the packet holds only parameter 1's value.
+	c.dispatch([]byte{mysql.COM_STMT_SEND_LONG_DATA, 1, 0, 0, 0, 0, 0})
+	types := []byte{mysql.MYSQL_TYPE_BLOB, 0, mysql.MYSQL_TYPE_TINY, 0}
+	_, err := c.handleStmtExecute(executePacket([]byte{0}, types, []byte{5}))
+	require.NoError(t, err)
+	require.Equal(t, [][]any{{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte{}}, int8(5)}}, h.args)
+}
+
+func TestStmtExecuteLongDataRequiresStringType(t *testing.T) {
+	// MySQL 8.0 accepts long data only for the string and blob types and
+	// answers ER_MALFORMED_PACKET for any other declared type.
+	for _, tp := range []byte{
+		mysql.MYSQL_TYPE_TINY_BLOB, mysql.MYSQL_TYPE_MEDIUM_BLOB, mysql.MYSQL_TYPE_LONG_BLOB,
+		mysql.MYSQL_TYPE_BLOB, mysql.MYSQL_TYPE_VAR_STRING, mysql.MYSQL_TYPE_STRING,
+	} {
+		h := &recordingStmtHandler{params: 1}
+		c := newStmtTestConn(h)
+		c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT ?"...))
+		c.dispatch([]byte{mysql.COM_STMT_SEND_LONG_DATA, 1, 0, 0, 0, 0, 0, '4', '2'})
+		_, err := c.handleStmtExecute(executePacket([]byte{0}, []byte{tp, 0}, nil))
+		require.NoError(t, err, "type %d", tp)
+		require.Equal(t, [][]any{{mysql.TypedBytes{Type: tp, Bytes: []byte("42")}}}, h.args)
+	}
+
+	for _, tp := range []byte{
+		mysql.MYSQL_TYPE_LONG, mysql.MYSQL_TYPE_LONGLONG, mysql.MYSQL_TYPE_DATETIME,
+		mysql.MYSQL_TYPE_VARCHAR, mysql.MYSQL_TYPE_JSON, mysql.MYSQL_TYPE_NEWDECIMAL,
+		mysql.MYSQL_TYPE_ENUM, mysql.MYSQL_TYPE_GEOMETRY,
+	} {
+		h := &recordingStmtHandler{params: 2}
+		c := newStmtTestConn(h)
+		c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT ?, ?"...))
+		c.dispatch([]byte{mysql.COM_STMT_SEND_LONG_DATA, 1, 0, 0, 0, 0, 0, '4', '2'})
+		types := []byte{tp, 0, mysql.MYSQL_TYPE_TINY, 0}
+		_, err := c.handleStmtExecute(executePacket([]byte{0}, types, []byte{5}))
+		var myErr *mysql.MyError
+		require.ErrorAs(t, err, &myErr, "type %d", tp)
+		require.Equal(t, uint16(mysql.ER_MALFORMED_PACKET), myErr.Code, "type %d", tp)
+		require.Empty(t, h.args)
+	}
+}
+
+func TestStmtMalformedPacketCodes(t *testing.T) {
+	h := &recordingStmtHandler{params: 1}
+	c := newStmtTestConn(h)
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT ?"...))
+	long := []byte{mysql.MYSQL_TYPE_LONG, 0}
+	str := []byte{mysql.MYSQL_TYPE_VAR_STRING, 0}
+
+	// Codes measured against MySQL 8.0.44.
+	for _, tc := range []struct {
+		name string
+		run  func() error
+		code uint16
+	}{
+		{"execute without parameters block", func() error {
+			_, err := c.handleStmtExecute([]byte{1, 0, 0, 0, 0})
+			return err
+		}, mysql.ER_MALFORMED_PACKET},
+		{"execute without null bitmap", func() error {
+			_, err := c.handleStmtExecute(executePacket(nil, nil, nil)[:9])
+			return err
+		}, mysql.ER_MALFORMED_PACKET},
+		{"truncated types", func() error {
+			_, err := c.handleStmtExecute(executePacket([]byte{0}, long[:1], nil))
+			return err
+		}, mysql.ER_MALFORMED_PACKET},
+		{"truncated fixed-width value", func() error {
+			_, err := c.handleStmtExecute(executePacket([]byte{0}, long, []byte{1, 2}))
+			return err
+		}, mysql.ER_MALFORMED_PACKET},
+		{"truncated length-encoded value", func() error {
+			_, err := c.handleStmtExecute(executePacket([]byte{0}, str, []byte{5, 'a'}))
+			return err
+		}, mysql.ER_MALFORMED_PACKET},
+		{"unknown type", func() error {
+			_, err := c.handleStmtExecute(executePacket([]byte{0}, []byte{0x14, 0}, []byte{1, 'a'}))
+			return err
+		}, mysql.ER_WRONG_ARGUMENTS},
+		{"short reset", func() error {
+			_, err := c.handleStmtReset([]byte{1, 0})
+			return err
+		}, mysql.ER_MALFORMED_PACKET},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var myErr *mysql.MyError
+			require.ErrorAs(t, tc.run(), &myErr)
+			require.Equal(t, tc.code, myErr.Code)
+		})
+	}
+	require.Empty(t, h.args)
+}
+
+func TestResetStmtsReportsCloseErrors(t *testing.T) {
+	closeErr := stderrors.New("close failed")
+	h := &recordingStmtHandler{closeErr: closeErr}
+	c := newStmtTestConn(h)
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT 1"...))
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT 2"...))
+
+	err := c.ResetStmts()
+	require.ErrorIs(t, err, closeErr)
+	require.ElementsMatch(t, []any{1, 2}, h.closed)
+	require.Empty(t, c.stmts, "statements are deallocated even when a close fails")
 }
 
 // Clients only send the parameter types (new-params-bound = 1) when they change,
@@ -326,9 +605,9 @@ func TestHandleStmtExecuteLongDataReusesParamTypes(t *testing.T) {
 
 	require.Equal(t, [][]any{
 		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("x")}},
-		{[]byte("long")},
+		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("long")}},
 		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("y")}},
-		{[]byte("again")},
+		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("again")}},
 	}, h.args)
 }
 
@@ -681,40 +960,6 @@ func TestStmtCursorWithoutResultset(t *testing.T) {
 	require.Len(t, packets, 1)
 	require.Equal(t, mysql.OK_HEADER, packets[0][0])
 	require.False(t, c.HasStatus(mysql.SERVER_STATUS_CURSOR_EXISTS))
-}
-
-// closeRecordingHandler records the contexts passed to HandleStmtClose.
-type closeRecordingHandler struct {
-	EmptyHandler
-	closed   []any
-	closeErr error
-}
-
-func (h *closeRecordingHandler) HandleStmtClose(context any) error {
-	h.closed = append(h.closed, context)
-	return h.closeErr
-}
-
-func TestResetStmts(t *testing.T) {
-	h := &closeRecordingHandler{}
-	c := &Conn{h: h, stmts: map[uint32]*Stmt{1: {Context: 1}, 2: {Context: 2}}}
-
-	require.NoError(t, c.ResetStmts())
-	require.ElementsMatch(t, []any{1, 2}, h.closed)
-	require.Empty(t, c.stmts)
-
-	_, err := c.handleStmtExecute([]byte{1, 0, 0, 0, 0, 1, 0, 0, 0})
-	require.ErrorContains(t, err, "Unknown prepared statement handler (1)")
-}
-
-func TestResetStmtsReportsCloseErrors(t *testing.T) {
-	closeErr := errors.New("close failed")
-	h := &closeRecordingHandler{closeErr: closeErr}
-	c := &Conn{h: h, stmts: map[uint32]*Stmt{1: {Context: 1}, 2: {Context: 2}}}
-
-	require.ErrorIs(t, c.ResetStmts(), closeErr)
-	require.ElementsMatch(t, []any{1, 2}, h.closed)
-	require.Empty(t, c.stmts, "statements are deallocated even when a close fails")
 }
 
 // A string parameter whose length is truncated or larger than the packet is
