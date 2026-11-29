@@ -38,8 +38,9 @@ type Handler interface {
 }
 
 // MultiResultHandler is implemented by a Handler that answers one COM_QUERY
-// with several results, e.g. for CLIENT_MULTI_STATEMENTS. COM_QUERY is then
-// dispatched to HandleMultiQuery instead of HandleQuery.
+// with several results, e.g. for CLIENT_MULTI_STATEMENTS. Every COM_QUERY,
+// including a single statement, then goes to HandleMultiQuery; HandleQuery is
+// not called.
 type MultiResultHandler interface {
 	// HandleMultiQuery passes every result but the last to more, which writes
 	// it with SERVER_MORE_RESULTS_EXISTS, and returns the last result or an
