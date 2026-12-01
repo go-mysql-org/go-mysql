@@ -26,10 +26,18 @@ const (
 	// DefaultReadBufferSize is the bufio.Reader size used by NewConn and
 	// EnableReadBuffering.
 	DefaultReadBufferSize = 64 * 1024
+	// DefaultMaxAllowedPacket is the max_allowed_packet default of a MySQL 8.0 server.
+	DefaultMaxAllowedPacket = 64 << 20
 
 	// A payload of more than twice firstStepSize is read in two steps: this much first, then the rest.
 	firstStepSize = 256 * 1024
 )
+
+// ErrPacketTooLarge reports a payload over the connection's MaxAllowedPacket.
+// It wraps mysql.ErrBadConn because the refused payload is not drained, leaving
+// the stream desynced. Not fmt.Errorf: mysql.ErrorEqual needs ErrBadConn
+// reachable through Cause, which only pingcap/errors provides.
+var ErrPacketTooLarge = errors.WithMessage(mysql.ErrBadConn, "packet payload exceeds max allowed packet")
 
 // Conn is the base class to handle MySQL protocol.
 type Conn struct {
@@ -47,6 +55,10 @@ type Conn struct {
 	bw *bufio.Writer
 
 	copyNBuf []byte
+
+	// MaxAllowedPacket bounds the reassembled payload of one logical packet; 0 or
+	// less means unlimited. Set it before the first read to cover the handshake.
+	MaxAllowedPacket int
 
 	header [4]byte
 
@@ -337,6 +349,10 @@ func (c *Conn) copyN(dst io.Writer, n int64) (int64, error) {
 	return written, nil
 }
 
+// ReadPacketTo reads one logical packet into w, reassembling the continuations
+// MySQL uses for payloads of MaxPayloadLen (16MiB) or more. MaxAllowedPacket, if
+// set, is checked against each declared length before that payload is read or
+// the buffer is grown for it, so refusing one costs a header and nothing else.
 func (c *Conn) ReadPacketTo(w io.Writer) error {
 	c.syncSequenceForRead()
 	if c.Compression != mysql.MYSQL_COMPRESS_NONE {
@@ -355,56 +371,63 @@ func (c *Conn) ReadPacketTo(w io.Writer) error {
 		utils.BytesBufferPut(b)
 	}()
 
-	// packets that come in a compressed packet may be partial
-	// so use the copyN function to read the packet header into a
-	// buffer, since copyN is capable of getting the next compressed
-	// packet and updating the Conn state with a new compressedReader.
-	if _, err := c.copyN(b, 4); err != nil {
-		return errors.Wrapf(mysql.ErrBadConn, "io.ReadFull(header) failed. err %v", err)
-	}
-	// copy was successful so copy the 4 bytes from the buffer to the header
-	copy(c.header[:4], b.Bytes()[:4])
+	// int64 because enough 16MiB continuations would wrap a 32-bit int.
+	var payload int64
 
-	length := int(uint32(c.header[0]) | uint32(c.header[1])<<8 | uint32(c.header[2])<<16)
-	sequence := c.header[3]
-
-	if sequence != c.Sequence {
-		// A mismatched sequence leaves the stream desynced beyond recovery, so the
-		// connection is unusable: report it as bad, like the read failures above, so
-		// callers discard it instead of retrying on it.
-		return errors.Wrapf(mysql.ErrBadConn, "invalid sequence %d != %d", sequence, c.Sequence)
-	}
-
-	c.Sequence++
-
-	remaining := length
-	if buf, ok := w.(*bytes.Buffer); ok {
-		// Allocate the buffer with expected length directly instead of call `grow` and migrate data many times.
-		// But the length is what the peer announced, and it may never send that much, so a long payload is read in
-		// two steps: the buffer is grown for the second only once the first has arrived. (Growing a bytes.Buffer by
-		// less than its size doubles it, so a payload of up to twice the first step stays one step.)
-		if remaining > 2*firstStepSize {
-			buf.Grow(firstStepSize)
-			if err := c.copyPayload(w, firstStepSize); err != nil {
-				return err
-			}
-			remaining -= firstStepSize
+	for {
+		// packets that come in a compressed packet may be partial
+		// so use the copyN function to read the packet header into a
+		// buffer, since copyN is capable of getting the next compressed
+		// packet and updating the Conn state with a new compressedReader.
+		b.Reset()
+		if _, err := c.copyN(b, 4); err != nil {
+			return errors.Wrapf(mysql.ErrBadConn, "io.ReadFull(header) failed. err %v", err)
 		}
-		buf.Grow(remaining)
-	}
+		// copy was successful so copy the 4 bytes from the buffer to the header
+		copy(c.header[:4], b.Bytes()[:4])
 
-	if err := c.copyPayload(w, remaining); err != nil {
-		return err
-	}
-	if length < mysql.MaxPayloadLen {
-		return nil
-	}
+		length := int(uint32(c.header[0]) | uint32(c.header[1])<<8 | uint32(c.header[2])<<16)
+		sequence := c.header[3]
 
-	if err := c.ReadPacketTo(w); err != nil {
-		return errors.Wrap(err, "ReadPacketTo failed")
-	}
+		if sequence != c.Sequence {
+			// A mismatched sequence leaves the stream desynced beyond recovery, so the
+			// connection is unusable: report it as bad, like the read failures above, so
+			// callers discard it instead of retrying on it.
+			return errors.Wrapf(mysql.ErrBadConn, "invalid sequence %d != %d", sequence, c.Sequence)
+		}
 
-	return nil
+		c.Sequence++
+
+		payload += int64(length)
+		if c.MaxAllowedPacket > 0 && payload > int64(c.MaxAllowedPacket) {
+			return errors.Wrapf(ErrPacketTooLarge, "%d bytes declared, limit %d", payload, c.MaxAllowedPacket)
+		}
+
+		remaining := length
+		if buf, ok := w.(*bytes.Buffer); ok {
+			// Allocate the buffer with expected length directly instead of call `grow` and migrate data many times.
+			// But the length is what the peer announced, and it may never send that much, so a long payload is read in
+			// two steps: the buffer is grown for the second only once the first has arrived. (Growing a bytes.Buffer by
+			// less than its size doubles it, so a payload of up to twice the first step stays one step.)
+			if remaining > 2*firstStepSize {
+				buf.Grow(firstStepSize)
+				if err := c.copyPayload(w, firstStepSize); err != nil {
+					return err
+				}
+				remaining -= firstStepSize
+			}
+			buf.Grow(remaining)
+		}
+
+		if err := c.copyPayload(w, remaining); err != nil {
+			return err
+		}
+
+		// Only a full-length packet is continued.
+		if length < mysql.MaxPayloadLen {
+			return nil
+		}
+	}
 }
 
 // copyPayload copies the next n bytes of a packet's payload to w.
