@@ -114,11 +114,7 @@ func (c *Conn) handshake() error {
 	}
 
 	if err := c.readHandshakeResponse(); err != nil {
-		err = c.accessDeniedError(err)
-		if errors.Is(err, packet.ErrPacketTooLarge) {
-			// Report an oversized handshake response the way MySQL does.
-			err = mysql.NewDefaultError(mysql.ER_NET_PACKET_TOO_LARGE)
-		}
+		err = packetTooLargeError(c.accessDeniedError(err))
 		c.authHandler.OnAuthFailure(c, err)
 		_ = c.writeError(err)
 		return err
@@ -136,6 +132,15 @@ func (c *Conn) handshake() error {
 	c.ResetSequence()
 
 	return nil
+}
+
+// packetTooLargeError turns packet.ErrPacketTooLarge into the
+// ER_NET_PACKET_TOO_LARGE MySQL sends; other errors are returned unchanged.
+func packetTooLargeError(err error) error {
+	if errors.Is(err, packet.ErrPacketTooLarge) {
+		return mysql.NewDefaultError(mysql.ER_NET_PACKET_TOO_LARGE)
+	}
+	return err
 }
 
 // accessDeniedError turns ErrAccessDenied into the ER_ACCESS_DENIED_ERROR a

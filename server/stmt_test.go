@@ -307,6 +307,37 @@ func TestStmtExecuteRejectedFlagConsumesLongData(t *testing.T) {
 	require.Equal(t, [][]any{{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_VAR_STRING, Bytes: []byte("y")}}}, h.args)
 }
 
+// A failed execution, whether the handler or the packet failed, consumes the
+// long data and keeps the bound types.
+func TestStmtExecuteFailureConsumesLongData(t *testing.T) {
+	h := &recordingStmtHandler{params: 1}
+	c := newStmtTestConn(h)
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT ?"...))
+	types := []byte{mysql.MYSQL_TYPE_VAR_STRING, 0}
+
+	h.err = mysql.NewError(mysql.ER_UNKNOWN_ERROR, "handler failed")
+	c.dispatch(longDataPacket(0, "x"))
+	_, err := c.handleStmtExecute(executePacket([]byte{0}, types, nil))
+	require.Error(t, err)
+	h.err = nil
+
+	// This packet ends before the NULL bitmap.
+	c.dispatch(longDataPacket(0, "y"))
+	_, err = c.handleStmtExecute([]byte{1, 0, 0, 0, mysql.CURSOR_TYPE_NO_CURSOR, 1, 0, 0, 0})
+	var myErr *mysql.MyError
+	require.ErrorAs(t, err, &myErr)
+	require.Equal(t, uint16(mysql.ER_MALFORMED_PACKET), myErr.Code)
+
+	// No long data is left, and the types from the first execution decode
+	// this new-params-bound = 0 execution.
+	_, err = c.handleStmtExecute(executePacket([]byte{0}, nil, []byte{1, 'z'}))
+	require.NoError(t, err)
+	require.Equal(t, [][]any{
+		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_VAR_STRING, Bytes: []byte("x")}},
+		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_VAR_STRING, Bytes: []byte("z")}},
+	}, h.args)
+}
+
 func TestStmtExecuteLongData(t *testing.T) {
 	h := &recordingStmtHandler{params: 2}
 	c := newStmtTestConn(h)
@@ -520,6 +551,20 @@ func TestStmtLongDataMaxAllowedPacket(t *testing.T) {
 		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("abcd")}, mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("efgh")}},
 		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("x")}, mysql.TypedBytes{Type: mysql.MYSQL_TYPE_BLOB, Bytes: []byte("y")}},
 	}, h.args)
+}
+
+// The long-data bound is the one the connection's packet.Conn enforces, not a
+// separate read of the Server's.
+func TestStmtLongDataUsesConnMaxAllowedPacket(t *testing.T) {
+	h := &recordingStmtHandler{params: 1}
+	c := newStmtTestConn(h)
+	c.serverConf = &Server{MaxAllowedPacket: 1 << 20}
+	c.Conn = packet.NewConn(&mockconn.MockConn{})
+	c.MaxAllowedPacket = 4
+	c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT ?"...))
+
+	c.dispatch(longDataPacket(0, "abcde"))
+	require.Error(t, c.stmts[1].longDataErr)
 }
 
 // Clients only send the parameter types (new-params-bound = 1) when they change,

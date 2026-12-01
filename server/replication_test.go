@@ -107,7 +107,7 @@ func TestParseBinlogDumpGTID_MalformedPacket(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := parseBinlogDumpGTID(tc.data)
-			require.Equal(t, mysql.ErrMalformPacket, err)
+			require.Equal(t, errMalformedPacket, err)
 		})
 	}
 }
@@ -136,7 +136,7 @@ func TestParseBinlogDump(t *testing.T) {
 		{
 			name:    "too short packet",
 			data:    []byte{0x01, 0x02, 0x03},
-			wantErr: mysql.ErrMalformPacket,
+			wantErr: errMalformedPacket,
 		},
 	}
 

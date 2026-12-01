@@ -590,6 +590,25 @@ func TestReadPacketMultiPacketPayloadWithinLimit(t *testing.T) {
 	require.Equal(t, uint8(2), c.Sequence, "both packets should be accounted for")
 }
 
+// TestReadPacketSinglePacketAtLimit pins the bound as inclusive for a single
+// packet: exactly MaxAllowedPacket is read, one byte more is refused.
+func TestReadPacketSinglePacketAtLimit(t *testing.T) {
+	const limit = 64
+	payload := bytes.Repeat([]byte("x"), limit)
+	c := newReadTestConn(mysqlPacket(0, payload), mysql.MYSQL_COMPRESS_NONE)
+	c.MaxAllowedPacket = limit
+
+	got, err := c.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
+
+	c = newReadTestConn(mysqlPacket(0, bytes.Repeat([]byte("x"), limit+1)), mysql.MYSQL_COMPRESS_NONE)
+	c.MaxAllowedPacket = limit
+
+	_, err = c.ReadPacket()
+	require.ErrorIs(t, err, ErrPacketTooLarge)
+}
+
 // TestReadPacketUnlimitedByDefault keeps the limit opt-in at the packet layer.
 func TestReadPacketUnlimitedByDefault(t *testing.T) {
 	payload := bytes.Repeat([]byte("z"), 4096)

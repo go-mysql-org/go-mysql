@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -158,6 +159,56 @@ func TestChangeUserAuthFailureClosesConnection(t *testing.T) {
 			require.Error(t, err, "MySQL closes the connection after a failed change")
 		})
 	}
+}
+
+// An oversized auth switch response during COM_CHANGE_USER gets 1153, as an
+// oversized command does, not 1105 with the Go error text.
+func TestChangeUserAuthSwitchResponseOverMaxAllowedPacket(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+	auth := newChangeUserAuth(t)
+	served := make(chan error, 1)
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			served <- err
+			return
+		}
+		srv := NewDefaultServer()
+		srv.MaxAllowedPacket = 1024
+		co, err := srv.NewCustomizedConn(conn, auth, &changeUserHandler{})
+		if err != nil {
+			served <- err
+			return
+		}
+		served <- co.HandleCommand()
+	}()
+
+	c, err := client.Connect(l.Addr().String(), "u1", "p1", "db1")
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.SetDeadline(time.Now().Add(10*time.Second)))
+
+	// u2 uses caching_sha2_password, so the server asks for an auth switch.
+	c.ResetSequence()
+	pkt := append(make([]byte, 4), mysql.COM_CHANGE_USER)
+	pkt = append(pkt, "u2\x00\x00\x00"...) // user, empty auth response, empty db
+	require.NoError(t, c.WritePacket(pkt))
+	payload, err := c.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, mysql.EOF_HEADER, payload[0], "want an auth switch request")
+
+	// An auth switch response declaring 2000 bytes, with no payload.
+	_, err = c.Write([]byte{0xd0, 0x07, 0x00, c.Sequence})
+	require.NoError(t, err)
+	c.Sequence++
+
+	payload, err = c.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, uint16(mysql.ER_NET_PACKET_TOO_LARGE), errPacketCode(t, payload))
+	require.Equal(t, int32(1), auth.onFailureCalled.Load())
+	require.Error(t, <-served)
 }
 
 func TestChangeUserHandlerErrorClosesConnection(t *testing.T) {

@@ -65,13 +65,17 @@ func (c *Conn) cursorsEnabled() bool {
 	return c.serverConf == nil || c.serverConf.CursorsEnabled()
 }
 
-// maxAllowedPacket is the server's MaxAllowedPacket; 0 (unlimited) without a
-// Server.
+// maxAllowedPacket is the limit the connection's packet.Conn enforces, so long
+// data and inbound packets share one value. Without a packet.Conn it is the
+// server's MaxAllowedPacket, and 0 (unlimited) without a Server either.
 func (c *Conn) maxAllowedPacket() int {
-	if c.serverConf == nil {
-		return 0
+	if c.Conn != nil {
+		return c.MaxAllowedPacket
 	}
-	return c.serverConf.MaxAllowedPacket
+	if c.serverConf != nil {
+		return c.serverConf.MaxAllowedPacket
+	}
+	return 0
 }
 
 func (c *Conn) writePrepare(s *Stmt) error {
@@ -466,7 +470,7 @@ func (c *Conn) handleStmtSendLongData(data []byte) error {
 	}
 	// MySQL bounds each parameter's long data by max_allowed_packet; past it
 	// the long data is discarded and the error waits for COM_STMT_EXECUTE.
-	if limit := c.maxAllowedPacket(); limit > 0 && len(s.longData[paramID])+len(data)-6 > limit {
+	if limit := c.maxAllowedPacket(); limit > 0 && len(data)-6 > limit-len(s.longData[paramID]) {
 		s.ResetParams()
 		s.longDataErr = mysql.NewError(mysql.ER_UNKNOWN_ERROR,
 			"Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes")

@@ -8,7 +8,7 @@ import (
 
 func parseBinlogDump(data []byte) (mysql.Position, error) {
 	if len(data) < 10 {
-		return mysql.Position{}, mysql.ErrMalformPacket
+		return mysql.Position{}, errMalformedPacket
 	}
 	var p mysql.Position
 	p.Pos = binary.LittleEndian.Uint32(data[0:4])
@@ -19,7 +19,7 @@ func parseBinlogDump(data []byte) (mysql.Position, error) {
 
 func parseBinlogDumpGTID(data []byte) (*mysql.MysqlGTIDSet, error) {
 	if len(data) < 22 {
-		return nil, mysql.ErrMalformPacket
+		return nil, errMalformedPacket
 	}
 
 	pos := 0
@@ -31,7 +31,7 @@ func parseBinlogDumpGTID(data []byte) (*mysql.MysqlGTIDSet, error) {
 	pos += 4
 
 	if len(data) < pos+nameSize+8+4 {
-		return nil, mysql.ErrMalformPacket
+		return nil, errMalformedPacket
 	}
 
 	pos += nameSize // binlog filename
@@ -42,7 +42,7 @@ func parseBinlogDumpGTID(data []byte) (*mysql.MysqlGTIDSet, error) {
 	pos += 4
 
 	if len(data) < pos+dataSize {
-		return nil, mysql.ErrMalformPacket
+		return nil, errMalformedPacket
 	}
 
 	// parse GTID set
