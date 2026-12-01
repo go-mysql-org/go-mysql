@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/utils"
@@ -98,6 +99,10 @@ type (
 	}
 )
 
+// JsonDiffs is the ordered list of changes in one partial JSON column.
+// A partial column is always a JsonDiffs: one diff, several, or none.
+type JsonDiffs []*JsonDiff //nolint:revive // spelled like JsonDiff, not JSONDiffs
+
 func (op JsonDiffOperation) String() string {
 	switch op {
 	case JsonDiffOperationReplace:
@@ -113,6 +118,17 @@ func (op JsonDiffOperation) String() string {
 
 func (jd *JsonDiff) String() string {
 	return fmt.Sprintf("json_diff(op:%s path:%s value:%s)", jd.Op, jd.Path, jd.Value)
+}
+
+func (ds JsonDiffs) String() string {
+	var b strings.Builder
+	for i, d := range ds {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(d.String())
+	}
+	return b.String()
 }
 
 // MarshalJSON writes f in fixed-point notation and adds ".0" to integral
@@ -717,43 +733,91 @@ func (d *jsonBinaryDecoder) decodeVariableLength(data []byte) (int, int) {
 	return 0, 0
 }
 
-func (e *RowsEvent) decodeJSONPartialBinary(data []byte) (*JsonDiff, error) {
-	// see Json_diff_vector::read_binary() in mysql-server/sql/json_diff.cc
+func (e *RowsEvent) decodeJSONPartialBinary(data []byte) (JsonDiffs, error) {
+	// Json_diff_vector::read_binary walks a diff vector until its bytes are consumed.
+	diffs := JsonDiffs{}
+	for len(data) > 0 {
+		diff, rest, err := e.decodeOneJSONDiff(data, len(diffs))
+		if err != nil {
+			return nil, err
+		}
+		diffs = append(diffs, diff)
+		data = rest
+	}
+	return diffs, nil
+}
+
+func (e *RowsEvent) decodeOneJSONDiff(data []byte, index int) (*JsonDiff, []byte, error) {
 	operationNumber := JsonDiffOperation(data[0])
 	switch operationNumber {
 	case JsonDiffOperationReplace:
 	case JsonDiffOperationInsert:
 	case JsonDiffOperationRemove:
 	default:
-		return nil, ErrCorruptedJSONDiff
+		return nil, nil, ErrCorruptedJSONDiff
 	}
 	data = data[1:]
 
-	pathLength, _, n := mysql.LengthEncodedInt(data)
-	data = data[n:]
-
-	path := data[:pathLength]
-	data = data[pathLength:]
+	path, data, err := jsonDiffBytes(data)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	diff := &JsonDiff{
 		Op:   operationNumber,
 		Path: string(path),
-		// Value will be filled below
 	}
 
 	if operationNumber == JsonDiffOperationRemove {
-		return diff, nil
+		return diff, data, nil
 	}
 
-	valueLength, _, n := mysql.LengthEncodedInt(data)
-	data = data[n:]
+	value, data, err := jsonDiffBytes(data)
+	if err != nil {
+		return nil, nil, err
+	}
 
-	d, err := e.decodeJSONBinary(data[:valueLength])
+	// Cap the value at its own end so a JSONB offset cannot read the next diff.
+	decoded, err := e.decodeJSONBinary(value)
 	if err != nil {
 		// The path is left out: JSON keys can hold user data.
-		return nil, fmt.Errorf("cannot read json diff value (op %s, %d bytes): %w", operationNumber, valueLength, err)
+		return nil, nil, fmt.Errorf("cannot read json diff value (diff %d, op %s, %d bytes): %w", index, operationNumber, len(value), err)
 	}
-	diff.Value = string(d)
+	diff.Value = string(decoded)
 
-	return diff, nil
+	return diff, data, nil
+}
+
+// jsonDiffBytes reads one length-encoded blob from a JSON diff vector.
+// A NULL length (0xfb) or a length past the buffer is ErrCorruptedJSONDiff.
+func jsonDiffBytes(data []byte) ([]byte, []byte, error) {
+	if len(data) == 0 {
+		return nil, nil, ErrCorruptedJSONDiff
+	}
+	// LengthEncodedInt indexes past data[0] for 0xfc, 0xfd and 0xfe.
+	switch data[0] {
+	case 0xfc:
+		if len(data) < 3 {
+			return nil, nil, ErrCorruptedJSONDiff
+		}
+	case 0xfd:
+		if len(data) < 4 {
+			return nil, nil, ErrCorruptedJSONDiff
+		}
+	case 0xfe:
+		if len(data) < 9 {
+			return nil, nil, ErrCorruptedJSONDiff
+		}
+	}
+
+	nlen, isNull, n := mysql.LengthEncodedInt(data)
+	if isNull {
+		return nil, nil, ErrCorruptedJSONDiff
+	}
+	// Compared as uint64: int(nlen) wraps for a length above MaxInt.
+	if uint64(len(data)-n) < nlen {
+		return nil, nil, ErrCorruptedJSONDiff
+	}
+	end := n + int(nlen)
+	return data[n:end:end], data[end:], nil
 }

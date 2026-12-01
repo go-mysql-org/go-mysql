@@ -1263,6 +1263,111 @@ func TestRowsEventType(t *testing.T) {
 	}
 }
 
+func TestRowsEventPartialJSONDiffVector(t *testing.T) {
+	newEvent := func() *RowsEvent {
+		return &RowsEvent{
+			eventType: PARTIAL_UPDATE_ROWS_EVENT,
+			Table: &TableMapEvent{
+				ColumnType: []byte{mysql.MYSQL_TYPE_JSON},
+				ColumnMeta: []uint16{4},
+			},
+			ColumnCount: 1,
+		}
+	}
+	decode := func(t *testing.T, data []byte) *RowsEvent {
+		t.Helper()
+		e := newEvent()
+		n, err := e.decodeImage(data, []byte{0x01}, EnumRowImageTypeUpdateAI)
+		require.NoError(t, err)
+		require.Equal(t, len(data), n)
+		return e
+	}
+
+	t.Run("two replace diffs", func(t *testing.T) {
+		// $.a -> 1 and $.b -> 2.
+		data := []byte{
+			0x01, 0x01, 0x00,
+			0x12, 0x00, 0x00, 0x00, // payload length 18
+			0x00, 0x03, 0x24, 0x2e, 0x61, 0x03, 0x05, 0x01, 0x00, // REPLACE $.a int16 1
+			0x00, 0x03, 0x24, 0x2e, 0x62, 0x03, 0x05, 0x02, 0x00, // REPLACE $.b int16 2
+		}
+		e := decode(t, data)
+		require.Equal(t, JsonDiffs{
+			{Op: JsonDiffOperationReplace, Path: "$.a", Value: "1"},
+			{Op: JsonDiffOperationReplace, Path: "$.b", Value: "2"},
+		}, e.Rows[0][0])
+	})
+
+	t.Run("one replace diff", func(t *testing.T) {
+		data := []byte{
+			0x01, 0x01, 0x00,
+			0x09, 0x00, 0x00, 0x00, // payload length 9
+			0x00, 0x03, 0x24, 0x2e, 0x61, 0x03, 0x05, 0x01, 0x00, // REPLACE $.a int16 1
+		}
+		e := decode(t, data)
+		require.Equal(t, JsonDiffs{{Op: JsonDiffOperationReplace, Path: "$.a", Value: "1"}}, e.Rows[0][0])
+	})
+
+	t.Run("remove in the middle", func(t *testing.T) {
+		// REPLACE $.a=1, REMOVE $.b, INSERT $.c=3. 9+5+9 = 23.
+		data := []byte{
+			0x01, 0x01, 0x00,
+			0x17, 0x00, 0x00, 0x00,
+			0x00, 0x03, 0x24, 0x2e, 0x61, 0x03, 0x05, 0x01, 0x00,
+			0x02, 0x03, 0x24, 0x2e, 0x62,
+			0x01, 0x03, 0x24, 0x2e, 0x63, 0x03, 0x05, 0x03, 0x00,
+		}
+		e := decode(t, data)
+		require.Equal(t, JsonDiffs{
+			{Op: JsonDiffOperationReplace, Path: "$.a", Value: "1"},
+			{Op: JsonDiffOperationRemove, Path: "$.b"},
+			{Op: JsonDiffOperationInsert, Path: "$.c", Value: "3"},
+		}, e.Rows[0][0])
+	})
+
+	t.Run("empty vector", func(t *testing.T) {
+		data := []byte{0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}
+		e := decode(t, data)
+		require.Equal(t, JsonDiffs{}, e.Rows[0][0])
+	})
+
+	t.Run("truncated", func(t *testing.T) {
+		// The second diff is cut off after its path length.
+		data := []byte{
+			0x01, 0x01, 0x00,
+			0x0b, 0x00, 0x00, 0x00, // payload length 11
+			0x00, 0x03, 0x24, 0x2e, 0x61, 0x03, 0x05, 0x01, 0x00,
+			0x00, 0x03,
+		}
+		e := newEvent()
+		_, err := e.decodeImage(data, []byte{0x01}, EnumRowImageTypeUpdateAI)
+		require.ErrorIs(t, err, ErrCorruptedJSONDiff)
+	})
+
+	t.Run("null length", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			payload []byte
+		}{
+			// REPLACE, 0xfb path length, then an int16 value.
+			{name: "path", payload: []byte{0x00, 0xfb, 0x03, 0x05, 0x01, 0x00}},
+			// REPLACE $.a, 0xfb value length.
+			{name: "value", payload: []byte{0x00, 0x03, 0x24, 0x2e, 0x61, 0xfb}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				data := []byte{0x01, 0x01, 0x00}
+				var length [4]byte
+				binary.LittleEndian.PutUint32(length[:], uint32(len(tc.payload)))
+				data = append(data, length[:]...)
+				data = append(data, tc.payload...)
+				e := newEvent()
+				_, err := e.decodeImage(data, []byte{0x01}, EnumRowImageTypeUpdateAI)
+				require.ErrorIs(t, err, ErrCorruptedJSONDiff)
+			})
+		}
+	})
+}
+
 func TestRowsEventDecodeImageCorruptedJSONDiff(t *testing.T) {
 	// After image of a PARTIAL_UPDATE_ROWS_EVENT for a table with one JSON
 	// column. The JSON diff has an invalid operation.
@@ -1950,7 +2055,7 @@ func TestJSONDiffErrorOmitsPath(t *testing.T) {
 
 	msg := err.Error()
 	require.NotContains(t, msg, "canary_key")
-	require.Equal(t, "cannot read json diff value (op Replace, 2 bytes): invalid json type 99", msg)
+	require.Equal(t, "cannot read json diff value (diff 0, op Replace, 2 bytes): invalid json type 99", msg)
 }
 
 func TestRowsEventMariadbCompressed(t *testing.T) {
