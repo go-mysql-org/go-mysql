@@ -1900,7 +1900,7 @@ func TestRowsEventPanicErrorOmitsData(t *testing.T) {
 	var rtErr runtime.Error
 	require.ErrorAs(t, err, &rtErr)
 	require.EqualError(t, err, `parse rows event panic (WriteRowsEventV2, table "db"."tbl", table id 108, `+
-		"column count 1, row images decoded 1, row image offset 30, data length 31): "+rtErr.Error())
+		"column count 1, row images decoded 1, row offset 30, data length 31): "+rtErr.Error())
 
 	// The rows decoded before the panic are still in the event.
 	require.Equal(t, [][]any{{"row-value-canary"}}, e.Rows)
@@ -1914,7 +1914,7 @@ func TestRowsEventPanicErrorWithoutTableMap(t *testing.T) {
 	var rtErr runtime.Error
 	require.ErrorAs(t, err, &rtErr)
 	require.EqualError(t, err, "parse rows event panic (UnknownEvent, table <nil>, table id 0, "+
-		"column count 1, row images decoded 0, row image offset 0, data length 2): "+rtErr.Error())
+		"column count 1, row images decoded 0, row offset 0, data length 2): "+rtErr.Error())
 }
 
 func TestRowsEventPanicErrorFormat(t *testing.T) {
@@ -1926,7 +1926,7 @@ func TestRowsEventPanicErrorFormat(t *testing.T) {
 		Rows:        [][]any{{"before"}, {"after"}},
 	}
 	const prefix = `parse rows event panic (UpdateRowsEventV2, table "db"."t\nbl", table id 7, ` +
-		"column count 1, row images decoded 2, row image offset 40, data length 50): "
+		"column count 1, row images decoded 2, row offset 40, data length 50): "
 
 	// A panic value that is an error stays in the error chain.
 	err := e.decodePanicError(io.ErrUnexpectedEOF, 40, 50)
@@ -2159,7 +2159,7 @@ func TestRowsEventMariadbCompressed(t *testing.T) {
 	var rtErr runtime.Error
 	require.ErrorAs(t, err, &rtErr)
 	require.EqualError(t, err, `parse rows event panic (MariadbWriteRowsCompressedEventV1, table "db"."tbl", table id 108, `+
-		"column count 1, row images decoded 0, row image offset 0, data length 5): "+rtErr.Error())
+		"column count 1, row images decoded 0, row offset 0, data length 5): "+rtErr.Error())
 
 	// Malformed compressed data returns an error instead of panicking.
 	e = newEvent()
@@ -2174,5 +2174,5 @@ func TestRowsEventMariadbCompressed(t *testing.T) {
 	err = e.DecodeData(11, event())
 	require.ErrorAs(t, err, &rtErr)
 	require.EqualError(t, err, "parse rows event panic (MariadbWriteRowsCompressedEventV1, table <nil>, table id 0, "+
-		"column count 0, row images decoded 0, row image offset 11, data length 10): "+rtErr.Error())
+		"column count 0, row images decoded 0, row offset 11, data length 10): "+rtErr.Error())
 }
