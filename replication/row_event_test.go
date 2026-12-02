@@ -1917,6 +1917,40 @@ func TestRowsEventPanicErrorWithoutTableMap(t *testing.T) {
 		"column count 1, row images decoded 0, row offset 0, data length 2): "+rtErr.Error())
 }
 
+func TestRowsEventPanicErrorUpdateAfterImage(t *testing.T) {
+	e := &RowsEvent{
+		eventType:     UPDATE_ROWS_EVENTv2,
+		TableID:       108,
+		ColumnCount:   1,
+		ColumnBitmap1: []byte{0x01},
+		ColumnBitmap2: []byte{0x01},
+		needBitmap2:   true,
+		Table: &TableMapEvent{
+			Schema:      []byte("db"),
+			Table:       []byte("tbl"),
+			ColumnCount: 1,
+			ColumnType:  []byte{mysql.MYSQL_TYPE_VARCHAR},
+			ColumnMeta:  []uint16{255},
+		},
+	}
+
+	// UPDATE_ROWS_EVENTv2 rows with one VARCHAR column. The first row is
+	// complete. The after image of the second row ends after its null
+	// bitmap, so decoding its value panics. The error reports where the
+	// second row starts (6), not where its after image starts (9).
+	data := []byte{
+		0x00, 0x01, 'a', 0x00, 0x01, 'b', // row 1: before and after image
+		0x00, 0x01, 'c', 0x00, // row 2: before image, after image null bitmap
+	}
+	err := e.DecodeData(0, data)
+
+	var rtErr runtime.Error
+	require.ErrorAs(t, err, &rtErr)
+	require.EqualError(t, err, `parse rows event panic (UpdateRowsEventV2, table "db"."tbl", table id 108, `+
+		"column count 1, row images decoded 3, row offset 6, data length 10): "+rtErr.Error())
+	require.Equal(t, [][]any{{"a"}, {"b"}, {"c"}}, e.Rows)
+}
+
 func TestRowsEventPanicErrorFormat(t *testing.T) {
 	e := &RowsEvent{
 		eventType:   UPDATE_ROWS_EVENTv2,
