@@ -2,10 +2,12 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/packet"
 	"github.com/go-mysql-org/go-mysql/replication"
 	"github.com/go-mysql-org/go-mysql/stmt"
 	"github.com/go-mysql-org/go-mysql/utils"
@@ -36,6 +38,18 @@ type Handler interface {
 	HandleOtherCommand(cmd byte, data []byte) error
 }
 
+// MultiResultHandler is implemented by a Handler that answers one COM_QUERY
+// with several results, e.g. for CLIENT_MULTI_STATEMENTS. Every COM_QUERY,
+// including a single statement, then goes to HandleMultiQuery; HandleQuery is
+// not called.
+type MultiResultHandler interface {
+	// HandleMultiQuery passes every result but the last to more, which writes
+	// it with SERVER_MORE_RESULTS_EXISTS, and returns the last result or an
+	// error, as HandleQuery does. Set the status flags and warnings for each
+	// result before passing it to more. If more returns an error, return at once.
+	HandleMultiQuery(query string, more func(*mysql.Result) error) (*mysql.Result, error)
+}
+
 // ReplicationHandler is for handlers that want to implement the replication protocol
 type ReplicationHandler interface {
 	// handle Replication command
@@ -53,6 +67,13 @@ func (c *Conn) HandleCommand() error {
 
 	data, err := c.ReadPacket()
 	if err != nil {
+		// As MySQL does: report the oversized command, then close, since the
+		// undrained payload leaves the stream desynced anyway.
+		if errors.Is(err, packet.ErrPacketTooLarge) {
+			if writeErr := c.writeError(mysql.NewDefaultError(mysql.ER_NET_PACKET_TOO_LARGE)); writeErr == nil {
+				_ = c.Flush()
+			}
+		}
 		c.Close()
 		c.Conn = nil
 		return err
@@ -98,6 +119,9 @@ func (c *Conn) dispatch(data []byte) any {
 		c.Conn = nil
 		return noResponse{}
 	case mysql.COM_QUERY:
+		if h, ok := c.h.(MultiResultHandler); ok {
+			return c.handleMultiQuery(h, utils.ByteSliceToString(data))
+		}
 		r, err := c.h.HandleQuery(utils.ByteSliceToString(data))
 		if err != nil {
 			return err
@@ -209,6 +233,28 @@ func (c *Conn) dispatch(data []byte) any {
 	default:
 		return c.h.HandleOtherCommand(cmd, data)
 	}
+}
+
+// handleMultiQuery answers a COM_QUERY through h. Results passed to more are
+// written at once; the returned result or error ends the response.
+func (c *Conn) handleMultiQuery(h MultiResultHandler, query string) any {
+	var ended error
+	r, err := h.HandleMultiQuery(query, func(r *mysql.Result) error {
+		if ended != nil {
+			return ended
+		}
+		ended = c.writeMoreResult(r)
+		return ended
+	})
+	switch {
+	case errors.Is(ended, errStreamAnswered):
+		return noResponse{}
+	case ended != nil:
+		return writeFailed{ended}
+	case err != nil:
+		return err
+	}
+	return r
 }
 
 // EmptyHandler is a mostly empty implementation for demonstration purposes
