@@ -1249,6 +1249,7 @@ func TestRowsEventType(t *testing.T) {
 		{DELETE_ROWS_EVENTv1, EnumRowsEventTypeDelete},
 		{DELETE_ROWS_EVENTv2, EnumRowsEventTypeDelete},
 		{MARIADB_DELETE_ROWS_COMPRESSED_EVENT_V1, EnumRowsEventTypeDelete},
+		{PARTIAL_UPDATE_ROWS_EVENT, EnumRowsEventTypePartialUpdate},
 
 		// Whoops, these are not rows events at all
 		{EXEC_LOAD_EVENT, EnumRowsEventTypeUnknown},

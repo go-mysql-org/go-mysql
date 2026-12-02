@@ -965,6 +965,12 @@ const (
 	EnumRowsEventTypeInsert
 	EnumRowsEventTypeUpdate
 	EnumRowsEventTypeDelete
+	// EnumRowsEventTypePartialUpdate is a PARTIAL_UPDATE_ROWS_EVENT. MySQL
+	// writes it instead of UPDATE_ROWS_EVENT for every row-based UPDATE
+	// while binlog_row_value_options=PARTIAL_JSON is set, also for an UPDATE
+	// that changes no JSON column. A JSON column in its after images can
+	// hold a JSON diff instead of the full document.
+	EnumRowsEventTypePartialUpdate
 )
 
 func (t EnumRowsEventType) String() string {
@@ -975,6 +981,8 @@ func (t EnumRowsEventType) String() string {
 		return "update"
 	case EnumRowsEventTypeDelete:
 		return "delete"
+	case EnumRowsEventTypePartialUpdate:
+		return "partial update"
 	default:
 		return fmt.Sprintf("unknown (%d)", t)
 	}
@@ -1171,6 +1179,9 @@ func (e *RowsEvent) Decode(data []byte) error {
 	return e.DecodeData(pos, data)
 }
 
+// Type returns the operation that triggered the event. A
+// PARTIAL_UPDATE_ROWS_EVENT returns EnumRowsEventTypePartialUpdate, not
+// EnumRowsEventTypeUpdate.
 func (e *RowsEvent) Type() EnumRowsEventType {
 	switch e.eventType {
 	case WRITE_ROWS_EVENTv0, WRITE_ROWS_EVENTv1, WRITE_ROWS_EVENTv2, MARIADB_WRITE_ROWS_COMPRESSED_EVENT_V1:
@@ -1179,6 +1190,8 @@ func (e *RowsEvent) Type() EnumRowsEventType {
 		return EnumRowsEventTypeUpdate
 	case DELETE_ROWS_EVENTv0, DELETE_ROWS_EVENTv1, DELETE_ROWS_EVENTv2, MARIADB_DELETE_ROWS_COMPRESSED_EVENT_V1:
 		return EnumRowsEventTypeDelete
+	case PARTIAL_UPDATE_ROWS_EVENT:
+		return EnumRowsEventTypePartialUpdate
 	default:
 		return EnumRowsEventTypeUnknown
 	}
