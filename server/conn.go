@@ -76,6 +76,9 @@ func (s *Server) NewCustomizedConn(conn net.Conn, authHandler AuthenticationHand
 	} else {
 		packetConn = packet.NewConn(conn)
 	}
+	// Before handshake(): the handshake response is client-supplied too, and read
+	// before the peer has proved anything.
+	packetConn.MaxAllowedPacket = s.MaxAllowedPacket
 
 	c := &Conn{
 		Conn:         packetConn,
@@ -111,7 +114,7 @@ func (c *Conn) handshake() error {
 	}
 
 	if err := c.readHandshakeResponse(); err != nil {
-		err = c.accessDeniedError(err)
+		err = packetTooLargeError(c.accessDeniedError(err))
 		c.authHandler.OnAuthFailure(c, err)
 		_ = c.writeError(err)
 		return err
@@ -129,6 +132,15 @@ func (c *Conn) handshake() error {
 	c.ResetSequence()
 
 	return nil
+}
+
+// packetTooLargeError turns packet.ErrPacketTooLarge into the
+// ER_NET_PACKET_TOO_LARGE MySQL sends; other errors are returned unchanged.
+func packetTooLargeError(err error) error {
+	if errors.Is(err, packet.ErrPacketTooLarge) {
+		return mysql.NewDefaultError(mysql.ER_NET_PACKET_TOO_LARGE)
+	}
+	return err
 }
 
 // accessDeniedError turns ErrAccessDenied into the ER_ACCESS_DENIED_ERROR a

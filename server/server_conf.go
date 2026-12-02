@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/packet"
 )
 
 // userConfigurableServerCapabilities lists handshake flags that may be toggled
@@ -15,6 +16,7 @@ import (
 // from server construction and must not be changed independently.
 const userConfigurableServerCapabilities = mysql.CLIENT_FOUND_ROWS |
 	mysql.CLIENT_LOCAL_FILES |
+	mysql.CLIENT_MULTI_STATEMENTS |
 	mysql.CLIENT_MULTI_RESULTS |
 	mysql.CLIENT_PS_MULTI_RESULTS |
 	mysql.CLIENT_DEPRECATE_EOF
@@ -47,6 +49,18 @@ type Server struct {
 	authProvider      AuthenticationProvider
 	initialStatus     atomic.Uint32 // SERVER_STATUS_* flags of a new connection (see SetInitialStatus)
 	cursorsDisabled   atomic.Bool   // see SetCursorsEnabled
+
+	// MaxAllowedPacket bounds the payload of a single inbound packet, as MySQL's
+	// max_allowed_packet does: a client over it gets ER_NET_PACKET_TOO_LARGE and
+	// is disconnected. It also bounds each prepared-statement parameter's
+	// COM_STMT_SEND_LONG_DATA, as in MySQL. The bound is per parameter, so a
+	// statement with n parameters can hold n times the limit.
+	//
+	// Each new connection copies it into its packet.Conn, and that copy is
+	// the limit for both: set Conn.MaxAllowedPacket to change one connection.
+	// Assign this field during setup; it is read without synchronisation, and
+	// 0 or less means unlimited.
+	MaxAllowedPacket int
 }
 
 // NewDefaultServer: New mysql server with default settings.
@@ -56,6 +70,9 @@ type Server struct {
 // non-TLS connection). By default, it will verify the client certificate if present. You can enable TLS support on
 // the client side without providing a client-side certificate. So only when you need the server to verify client
 // identity for maximum security, you need to set a signed certificate for the client.
+//
+// Inbound packets are limited to packet.DefaultMaxAllowedPacket; raise
+// MaxAllowedPacket if clients legitimately send larger payloads.
 func NewDefaultServer() *Server {
 	caPem, caKey := generateCA()
 	certPem, keyPem := generateAndSignRSACerts(caPem, caKey)
@@ -75,6 +92,7 @@ func NewDefaultServer() *Server {
 		tlsConfig:         tlsConf,
 		cacheShaPassword:  new(sync.Map),
 		authProvider:      &DefaultAuthenticationProvider{},
+		MaxAllowedPacket:  packet.DefaultMaxAllowedPacket,
 	}
 }
 
@@ -129,6 +147,7 @@ func NewServerWithAuth(serverVersion string, collationID uint8, defaultAuthMetho
 		tlsConfig:         tlsConfig,
 		cacheShaPassword:  new(sync.Map),
 		authProvider:      authProvider,
+		MaxAllowedPacket:  packet.DefaultMaxAllowedPacket,
 	}
 }
 
@@ -183,15 +202,21 @@ func (s *Server) Capability() uint32 {
 }
 
 // SetCapability enables additional server capabilities advertised in the handshake.
-// Only CLIENT_FOUND_ROWS, CLIENT_LOCAL_FILES, CLIENT_MULTI_RESULTS,
-// CLIENT_PS_MULTI_RESULTS, and CLIENT_DEPRECATE_EOF may be set; other flags are
-// managed by server construction (e.g. CLIENT_SSL requires TLS).
+// Only CLIENT_FOUND_ROWS, CLIENT_LOCAL_FILES, CLIENT_MULTI_STATEMENTS,
+// CLIENT_MULTI_RESULTS, CLIENT_PS_MULTI_RESULTS, and CLIENT_DEPRECATE_EOF may be
+// set; other flags are managed by server construction (e.g. CLIENT_SSL requires
+// TLS).
 //
 // Advertising a capability does not implement it. CLIENT_FOUND_ROWS, which makes an
 // UPDATE report rows matched instead of rows changed, is up to the Handler: this
 // package never computes affected rows. A Handler honoring it must check
 // (*Conn).HasCapability(mysql.CLIENT_FOUND_ROWS) and set AffectedRows on the
 // mysql.Result it returns accordingly.
+//
+// CLIENT_MULTI_STATEMENTS is likewise up to the Handler: this package never
+// splits a query. A Handler that honors it implements MultiResultHandler and
+// splits a COM_QUERY when the client has enabled the capability, in the
+// handshake or later with COM_SET_OPTION (which reaches HandleOtherCommand).
 func (s *Server) SetCapability(capability uint32) error {
 	if err := validateUserConfigurableCapability(capability); err != nil {
 		return err
@@ -206,8 +231,9 @@ func (s *Server) SetCapability(capability uint32) error {
 }
 
 // UnsetCapability disables server capabilities advertised in the handshake.
-// Only CLIENT_FOUND_ROWS, CLIENT_LOCAL_FILES, CLIENT_MULTI_RESULTS,
-// CLIENT_PS_MULTI_RESULTS, and CLIENT_DEPRECATE_EOF may be cleared via this API.
+// Only CLIENT_FOUND_ROWS, CLIENT_LOCAL_FILES, CLIENT_MULTI_STATEMENTS,
+// CLIENT_MULTI_RESULTS, CLIENT_PS_MULTI_RESULTS, and CLIENT_DEPRECATE_EOF may be
+// cleared via this API.
 func (s *Server) UnsetCapability(capability uint32) error {
 	if err := validateUserConfigurableCapability(capability); err != nil {
 		return err
@@ -226,7 +252,7 @@ func validateUserConfigurableCapability(capability uint32) error {
 		return fmt.Errorf("capability must not be zero")
 	}
 	if invalid := capability &^ userConfigurableServerCapabilities; invalid != 0 {
-		return fmt.Errorf("server capability %#x contains non-user-configurable flags %#x; only CLIENT_FOUND_ROWS, CLIENT_LOCAL_FILES, CLIENT_MULTI_RESULTS, CLIENT_PS_MULTI_RESULTS, and CLIENT_DEPRECATE_EOF are supported", capability, invalid)
+		return fmt.Errorf("server capability %#x contains non-user-configurable flags %#x; only CLIENT_FOUND_ROWS, CLIENT_LOCAL_FILES, CLIENT_MULTI_STATEMENTS, CLIENT_MULTI_RESULTS, CLIENT_PS_MULTI_RESULTS, and CLIENT_DEPRECATE_EOF are supported", capability, invalid)
 	}
 	return nil
 }

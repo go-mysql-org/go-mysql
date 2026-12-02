@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -376,4 +378,116 @@ func TestInitialStatusOnTheWire(t *testing.T) {
 			require.Equal(t, wantAutocommit, c.IsAutoCommit(), "COM_PING")
 		})
 	}
+}
+
+// readRawPacket reads one packet (4-byte header + payload) off the wire. These
+// tests speak the protocol directly, to send what no client would send.
+func readRawPacket(conn net.Conn) (seq byte, payload []byte, err error) {
+	var hdr [4]byte
+	if _, err = io.ReadFull(conn, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	length := int(uint32(hdr[0]) | uint32(hdr[1])<<8 | uint32(hdr[2])<<16)
+	payload = make([]byte, length)
+	if _, err = io.ReadFull(conn, payload); err != nil {
+		return 0, nil, err
+	}
+	return hdr[3], payload, nil
+}
+
+// errPacketCode returns the error code carried by an ERR packet.
+func errPacketCode(t *testing.T, payload []byte) uint16 {
+	t.Helper()
+	require.GreaterOrEqual(t, len(payload), 3, "too short to be an ERR packet")
+	require.Equal(t, mysql.ERR_HEADER, payload[0], "packet header should be ERR")
+	return binary.LittleEndian.Uint16(payload[1:3])
+}
+
+// serveOnce accepts one connection and runs the server side of it. The channel
+// carries the handshake error, or the result of serving one command.
+func serveOnce(t *testing.T, srv *Server, auth AuthenticationHandler) (addr string, served <-chan error) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	result := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			result <- err
+			return
+		}
+		c, err := srv.NewCustomizedConn(conn, auth, EmptyHandler{})
+		if err != nil {
+			result <- err
+			return
+		}
+		// Handshake succeeded, so the test is exercising the command phase.
+		result <- c.HandleCommand()
+	}()
+	return ln.Addr().String(), result
+}
+
+// TestHandshakeResponseOverMaxAllowedPacket covers the pre-auth exposure: the
+// handshake response is read before any credential is checked. Only the header
+// is sent, so the server must refuse on the declared length alone.
+func TestHandshakeResponseOverMaxAllowedPacket(t *testing.T) {
+	srv := NewDefaultServer()
+	srv.MaxAllowedPacket = 1024
+	addr, handshake := serveOnce(t, srv, NewInMemoryAuthenticationHandler())
+
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+
+	_, _, err = readRawPacket(conn)
+	require.NoError(t, err, "reading initial handshake")
+
+	// Handshake response declaring an 8KiB payload, sequence 1. No payload follows.
+	_, err = conn.Write([]byte{0x00, 0x20, 0x00, 0x01})
+	require.NoError(t, err, "writing oversized handshake response header")
+
+	_, payload, err := readRawPacket(conn)
+	require.NoError(t, err, "reading error response")
+	require.Equal(t, uint16(mysql.ER_NET_PACKET_TOO_LARGE), errPacketCode(t, payload))
+	require.Error(t, <-handshake, "NewCustomizedConn should reject an oversized handshake response")
+}
+
+// TestServerDefaultsToMySQLMaxAllowedPacket pins the default: unlimited is the
+// vulnerable configuration, so no constructor may leave the limit at zero.
+func TestServerDefaultsToMySQLMaxAllowedPacket(t *testing.T) {
+	require.Equal(t, packet.DefaultMaxAllowedPacket, NewDefaultServer().MaxAllowedPacket)
+	srv := NewServer("8.0.11", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
+	require.Equal(t, packet.DefaultMaxAllowedPacket, srv.MaxAllowedPacket)
+}
+
+// TestCommandOverMaxAllowedPacket covers the command phase, where a proxy spends
+// its life: an oversized command must be answered with ER_NET_PACKET_TOO_LARGE,
+// not merely dropped.
+func TestCommandOverMaxAllowedPacket(t *testing.T) {
+	srv := NewDefaultServer()
+	srv.MaxAllowedPacket = 1024
+	auth := NewInMemoryAuthenticationHandler()
+	require.NoError(t, auth.AddUser("packetuser", "packetpass"))
+	addr, served := serveOnce(t, srv, auth)
+
+	c, err := client.Connect(addr, "packetuser", "packetpass", "")
+	require.NoError(t, err)
+	defer c.Close()
+	// A server that failed to refuse would block on the promised payload; bound
+	// the read so that fails the test rather than hanging it.
+	require.NoError(t, c.SetDeadline(time.Now().Add(10*time.Second)))
+
+	// A command declaring a 4MiB payload, sequence 0, written under the client's
+	// packet layer so none follows. Its sequence is advanced by hand to match.
+	_, err = c.Write([]byte{0x00, 0x00, 0x40, 0x00})
+	require.NoError(t, err, "writing oversized command header")
+	c.Sequence = 1
+
+	payload, err := c.ReadPacket()
+	require.NoError(t, err, "reading error response")
+	require.Equal(t, uint16(mysql.ER_NET_PACKET_TOO_LARGE), errPacketCode(t, payload))
+	require.Error(t, <-served, "HandleCommand should reject an oversized command")
 }

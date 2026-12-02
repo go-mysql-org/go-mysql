@@ -69,7 +69,8 @@ func (c *Conn) changeUser(h ChangeUserHandler, data []byte) error {
 		err = c.compareAuthData(c.authPluginName, req.auth)
 	}
 	if err != nil {
-		err = c.accessDeniedError(err)
+		// An auth switch response is read here, so it can be oversized too.
+		err = packetTooLargeError(c.accessDeniedError(err))
 		c.authHandler.OnAuthFailure(c, err)
 		return err
 	}
@@ -86,12 +87,11 @@ func (c *Conn) changeUser(h ChangeUserHandler, data []byte) error {
 // parseChangeUser decodes a COM_CHANGE_USER payload (after the command byte).
 // See https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_change_user.html
 func (c *Conn) parseChangeUser(data []byte) (*changeUserRequest, error) {
-	malformed := mysql.NewDefaultError(mysql.ER_MALFORMED_PACKET)
 	req := &changeUserRequest{plugin: mysql.AUTH_NATIVE_PASSWORD}
 
 	user, rest, ok := bytes.Cut(data, []byte{0x00})
 	if !ok {
-		return nil, malformed
+		return nil, errMalformedPacket
 	}
 	// The strings are copied, as in the handshake: the user and attributes
 	// outlive the command, and would otherwise retain the whole packet.
@@ -100,7 +100,7 @@ func (c *Conn) parseChangeUser(data []byte) (*changeUserRequest, error) {
 	// The handshake requires CLIENT_SECURE_CONNECTION, so the auth response
 	// is always length-prefixed with one byte.
 	if len(rest) < 1 || len(rest) < 1+int(rest[0]) {
-		return nil, malformed
+		return nil, errMalformedPacket
 	}
 	authLen := int(rest[0])
 	if authLen > 0 {
@@ -110,7 +110,7 @@ func (c *Conn) parseChangeUser(data []byte) (*changeUserRequest, error) {
 
 	db, rest, ok := bytes.Cut(rest, []byte{0x00})
 	if !ok {
-		return nil, malformed
+		return nil, errMalformedPacket
 	}
 	req.db = string(db)
 
@@ -119,7 +119,7 @@ func (c *Conn) parseChangeUser(data []byte) (*changeUserRequest, error) {
 		return req, nil
 	}
 	if len(rest) < 2 {
-		return nil, malformed
+		return nil, errMalformedPacket
 	}
 	req.charset = binary.LittleEndian.Uint16(rest)
 	rest = rest[2:]
@@ -127,7 +127,7 @@ func (c *Conn) parseChangeUser(data []byte) (*changeUserRequest, error) {
 	if c.capability&mysql.CLIENT_PLUGIN_AUTH != 0 && len(rest) > 0 {
 		plugin, after, ok := bytes.Cut(rest, []byte{0x00})
 		if !ok {
-			return nil, malformed
+			return nil, errMalformedPacket
 		}
 		if len(plugin) > 0 {
 			req.plugin = string(plugin)
@@ -138,7 +138,7 @@ func (c *Conn) parseChangeUser(data []byte) (*changeUserRequest, error) {
 	if c.capability&mysql.CLIENT_CONNECT_ATTRS != 0 && len(rest) > 0 {
 		attrs, err := parseConnectAttributes(rest)
 		if err != nil {
-			return nil, malformed
+			return nil, errMalformedPacket
 		}
 		req.attributes = attrs
 	}
@@ -153,22 +153,22 @@ func parseConnectAttributes(data []byte) (attrs map[string]string, err error) {
 	// here is missed.
 	defer func() {
 		if recover() != nil {
-			attrs, err = nil, mysql.ErrMalformPacket
+			attrs, err = nil, errMalformedPacket
 		}
 	}()
 
 	if !lengthEncodedIntComplete(data) {
-		return nil, mysql.ErrMalformPacket
+		return nil, errMalformedPacket
 	}
 	total, isNull, n := mysql.LengthEncodedInt(data)
 	if isNull || n == 0 || uint64(len(data)-n) < total {
-		return nil, mysql.ErrMalformPacket
+		return nil, errMalformedPacket
 	}
 	data = data[n : n+int(total)]
 	attrs = make(map[string]string)
 	for len(data) > 0 {
 		if !lengthEncodedIntComplete(data) {
-			return nil, mysql.ErrMalformPacket
+			return nil, errMalformedPacket
 		}
 		key, _, n, err := mysql.LengthEncodedString(data)
 		if err != nil {
@@ -176,7 +176,7 @@ func parseConnectAttributes(data []byte) (attrs map[string]string, err error) {
 		}
 		data = data[n:]
 		if !lengthEncodedIntComplete(data) {
-			return nil, mysql.ErrMalformPacket
+			return nil, errMalformedPacket
 		}
 		value, _, n, err := mysql.LengthEncodedString(data)
 		if err != nil {
