@@ -243,7 +243,10 @@ func (ci Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 			select {
 			case <-ctx.Done():
 				ctx = context.Background()
-				_ = c.Conn.Close()
+				// Interrupt the in-flight I/O by closing only the transport.
+				// packet.Conn.Close also resets the packet sequence, which is
+				// owned by the goroutine running the operation.
+				_ = c.Conn.Conn.Close()
 			case ctx, ok = <-contexts:
 				if !ok {
 					return

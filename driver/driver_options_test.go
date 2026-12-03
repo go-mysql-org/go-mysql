@@ -176,6 +176,50 @@ func TestDriverOptions_ReadTimeout(t *testing.T) {
 	conn.Close()
 }
 
+// TestDriverOptions_ContextCancelDuringQuery cancels a statement while its
+// response is pending. The context watcher must interrupt the in-flight I/O
+// without mutating packet state owned by the active operation; run with -race.
+func TestDriverOptions_ContextCancelDuringQuery(t *testing.T) {
+	srv := createMockServer(t)
+	defer srv.Stop()
+
+	conn, err := sql.Open("mysql", "root@127.0.0.1:3307/test?retries=off")
+	require.NoError(t, err)
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	for _, tc := range []struct {
+		name string
+		args []any
+	}{
+		{name: "text protocol"},
+		{name: "prepared statement", args: []any{uint64(1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := "select * from slow;"
+			if len(tc.args) > 0 {
+				query = "select a, b from slow where a = ?"
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+
+			start := time.Now()
+			rows, err := conn.QueryContext(ctx, query, tc.args...)
+			require.Nil(t, rows)
+			require.Error(t, err)
+			// The mock server delays "slow" responses by one second.
+			require.Less(t, time.Since(start), 900*time.Millisecond)
+
+			// The pool must discard the interrupted connection and serve the next query.
+			rows, err = conn.QueryContext(context.Background(), "select * from fast;")
+			require.NoError(t, err)
+			require.NoError(t, rows.Close())
+		})
+	}
+}
+
 func TestDriverOptions_writeTimeout(t *testing.T) {
 	srv := createMockServer(t)
 	defer srv.Stop()
