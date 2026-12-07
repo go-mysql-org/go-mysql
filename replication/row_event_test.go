@@ -2,9 +2,12 @@ package replication
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -917,6 +920,11 @@ func TestTableMapOptMetaNames(t *testing.T) {
 	}
 }
 
+// tableMapEventPrim2 is the MySQL 8.0 event for _prim2 in
+// TestTableMapOptMetaPrimaryKey, also used by the truncation, corruption and
+// fuzz tests.
+var tableMapEventPrim2 = []byte("m\x00\x00\x00\x00\x00\x01\x00\x04test\x00\x06_prim2\x00\x04\x03\xfe\x03\x0f\x04\xfe(P\x00\x05\x01\x01\x00\x02\x01\xe0\x04\x12\x04col1\x03id1\x04col2\x03id2\t\x04\x01\x00\x03\n")
+
 func TestTableMapOptMetaPrimaryKey(t *testing.T) {
 	/*
 		create table _prim (id2 int, col varchar(30), id1 bigint, primary key (id1, id2));
@@ -967,7 +975,7 @@ func TestTableMapOptMetaPrimaryKey(t *testing.T) {
 		},
 		{
 			// mysql 8.0, case2
-			data:                     []byte("m\x00\x00\x00\x00\x00\x01\x00\x04test\x00\x06_prim2\x00\x04\x03\xfe\x03\x0f\x04\xfe(P\x00\x05\x01\x01\x00\x02\x01\xe0\x04\x12\x04col1\x03id1\x04col2\x03id2\t\x04\x01\x00\x03\n"),
+			data:                     tableMapEventPrim2,
 			expectedPrimaryKey:       case2PrimaryKey,
 			expectedPrimaryKeyPrefix: case2PrimaryKeyPrefix,
 		},
@@ -1301,6 +1309,10 @@ func TestRowsEventDecodeImageCorruptedJSONDiff(t *testing.T) {
 	require.Empty(t, string(out))
 }
 
+// tableMapEventTypes is the MySQL 8.0 event for _types in TestTableMapHelperMaps,
+// also used by the truncation, corruption and fuzz tests.
+var tableMapEventTypes = []byte("e\x00\x00\x00\x00\x00\x01\x00\x04test\x00\x06_types\x003\x10\x01\x01\x02\t\x03\b\xf6\x04\x05\x01\x02\t\x03\b\xf6\x04\x05\r\n\x13\x13\x12\x12\x11\x11\xfe\x0f\xfe\x0f\xfc\xfc\xfc\xfc\xfc\xfc\xfc\xfc\xfe\xfe\xff\xf5\xfe\xfe\xff\xff\xff\xff\xff\xff\xff1\x00\bA\x1e\x04\bA\x1e\x04\b\x00\x06\x00\x06\x00\x06\xee\xfe\xfc\x03\xfe@@\x00\x01\x02\x03\x04\x01\x02\x03\x04\xf7\x01\xf8\x01\x04\x04\xf8\x01\xf7\x01\x04\x04\x04\x04\x04\x04\x04\x00\x00\xfc\xc3\xff\xff\a\x01\x03\x00\u007f\x80\x03\f\x1c\xe0??????\xe0\xe0\xe0\xe0\a\b\x00\a\x06\x05\x04\x03\x02\x01\x04\xfc\x05\x02\x05b_bit\tn_boolean\tn_tinyint\nn_smallint\vn_mediumint\x05n_int\bn_bigint\tn_decimal\an_float\bn_double\nnu_tinyint\vnu_smallint\fnu_mediumint\x06nu_int\tnu_bigint\nnu_decimal\bnu_float\tnu_double\x06t_year\x06t_date\x06t_time\at_ftime\nt_datetime\vt_fdatetime\vt_timestamp\ft_ftimestamp\x06c_char\tc_varchar\bc_binary\vc_varbinary\nc_tinyblob\x06c_blob\fc_mediumblob\nc_longblob\nc_tinytext\x06c_text\fc_mediumtext\nc_longtext\x06e_enum\x05s_set\ng_geometry\x06j_json\x06s_set2\ae_enum2\x14g_geometrycollection\x0eg_multipolygon\x11g_multilinestring\fg_multipoint\tg_polygon\fg_linestring\ag_point\v\x04\xe0\xe0\x1c\x1c\x05\n\x02\x011\x012\x02\x013\x014\x06\n\x02\x01a\x01b\x02\x01c\x01d")
+
 func TestTableMapHelperMaps(t *testing.T) {
 	/*
 		CREATE TABLE `_types` (
@@ -1433,7 +1445,7 @@ func TestTableMapHelperMaps(t *testing.T) {
 	}{
 		{
 			flavor:              "mysql", // mysql 8.0
-			data:                []byte("e\x00\x00\x00\x00\x00\x01\x00\x04test\x00\x06_types\x003\x10\x01\x01\x02\t\x03\b\xf6\x04\x05\x01\x02\t\x03\b\xf6\x04\x05\r\n\x13\x13\x12\x12\x11\x11\xfe\x0f\xfe\x0f\xfc\xfc\xfc\xfc\xfc\xfc\xfc\xfc\xfe\xfe\xff\xf5\xfe\xfe\xff\xff\xff\xff\xff\xff\xff1\x00\bA\x1e\x04\bA\x1e\x04\b\x00\x06\x00\x06\x00\x06\xee\xfe\xfc\x03\xfe@@\x00\x01\x02\x03\x04\x01\x02\x03\x04\xf7\x01\xf8\x01\x04\x04\xf8\x01\xf7\x01\x04\x04\x04\x04\x04\x04\x04\x00\x00\xfc\xc3\xff\xff\a\x01\x03\x00\u007f\x80\x03\f\x1c\xe0??????\xe0\xe0\xe0\xe0\a\b\x00\a\x06\x05\x04\x03\x02\x01\x04\xfc\x05\x02\x05b_bit\tn_boolean\tn_tinyint\nn_smallint\vn_mediumint\x05n_int\bn_bigint\tn_decimal\an_float\bn_double\nnu_tinyint\vnu_smallint\fnu_mediumint\x06nu_int\tnu_bigint\nnu_decimal\bnu_float\tnu_double\x06t_year\x06t_date\x06t_time\at_ftime\nt_datetime\vt_fdatetime\vt_timestamp\ft_ftimestamp\x06c_char\tc_varchar\bc_binary\vc_varbinary\nc_tinyblob\x06c_blob\fc_mediumblob\nc_longblob\nc_tinytext\x06c_text\fc_mediumtext\nc_longtext\x06e_enum\x05s_set\ng_geometry\x06j_json\x06s_set2\ae_enum2\x14g_geometrycollection\x0eg_multipolygon\x11g_multilinestring\fg_multipoint\tg_polygon\fg_linestring\ag_point\v\x04\xe0\xe0\x1c\x1c\x05\n\x02\x011\x012\x02\x013\x014\x06\n\x02\x01a\x01b\x02\x01c\x01d"),
+			data:                tableMapEventTypes,
 			unsignedMap:         mysqlUnsignedMap,
 			collationMap:        mysqlCollationMap,
 			enumSetCollationMap: enumSetCollationMap,
@@ -1540,6 +1552,212 @@ func TestUnsignedMapWithYearColumn(t *testing.T) {
 		3: true,  // score     – unsigned (was wrongly false before the fix)
 	}
 	require.Equal(t, want, got)
+}
+
+// tableMapEventsFromServers are TABLE_MAP_EVENT bodies (6-byte table id,
+// without the common header and the checksum) written by MySQL, for the
+// truncation, corruption and fuzz tests. Between them they carry every
+// optional metadata field.
+//
+// ends lists the lengths at which a prefix of the body is a complete event:
+// the end of the NULL bitmap and the end of each optional metadata field.
+var tableMapEventsFromServers = []struct {
+	name string
+	data []byte
+	ends []int
+}{
+	{
+		name: "_types",
+		data: tableMapEventTypes,
+		ends: []int{131, 136, 150, 160, 681, 687, 699, 711},
+	},
+	{
+		name: "_prim2",
+		data: tableMapEventPrim2,
+		ends: []int{33, 36, 39, 59, 65},
+	},
+	{
+		name: "t_bigenum",
+		data: tableMapEventBigEnum(),
+		ends: []int{32, 35, 42, 47, 1446, 1449, 1452},
+	},
+	{
+		name: "t_vector",
+		data: tableMapEventVector,
+		ends: []int{30, 33, 36, 39, 46, 49, 52},
+	},
+}
+
+// tableMapEventBigEnum returns the event that MySQL 8.4.8 and 9.7.4 write with
+// binlog_row_metadata=FULL for
+//
+//	CREATE TABLE t_bigenum (id INT NOT NULL PRIMARY KEY, e ENUM('v1', 'v2', ..., 'v300'));
+//
+// Collation 255, the count of 300 values and the length of their 1,395-byte
+// field are all multi-byte length-encoded integers.
+func tableMapEventBigEnum() []byte {
+	data := []byte("X\x00\x00\x00\x00\x00\x01\x00\x04test\x00\tt_bigenum\x00\x02\x03\xfe\x02\xf7\x02\x02\x01\x01\x00\x04\x05\x02id\x01e\n\x03\xfc\xff\x00\x06\xfcs\x05\xfc,\x01")
+	for i := 1; i <= 300; i++ {
+		v := fmt.Sprintf("v%d", i)
+		data = append(data, byte(len(v)))
+		data = append(data, v...)
+	}
+	return append(data, "\b\x01\x00\f\x01\xc0"...)
+}
+
+// tableMapEventVector is the event that MySQL 9.7.4 writes with
+// binlog_row_metadata=FULL for
+//
+//	CREATE TABLE t_vector (id INT NOT NULL PRIMARY KEY, v VECTOR(3));
+//
+// Before the column names it has optional metadata field 13, the dimensions
+// of the VECTOR column, which go-mysql does not know.
+var tableMapEventVector = []byte("Y\x00\x00\x00\x00\x00\x01\x00\x04test\x00\bt_vector\x00\x02\x03\xf2\x01\x04\x02\x01\x01\x00\x02\x01?\r\x01\x03\x04\x05\x02id\x01v\b\x01\x00\f\x01\xc0")
+
+func TestTableMapOptMetaBigEnum(t *testing.T) {
+	e := &TableMapEvent{tableIDSize: 6}
+	require.NoError(t, e.Decode(tableMapEventBigEnum()))
+	require.Equal(t, []uint64{255}, e.EnumSetDefaultCharset)
+	vals := e.EnumStrValueString()
+	require.Len(t, vals, 1)
+	require.Len(t, vals[0], 300)
+	require.Equal(t, "v300", vals[0][299])
+}
+
+func TestTableMapOptMetaUnknownField(t *testing.T) {
+	e := &TableMapEvent{tableIDSize: 6}
+	require.NoError(t, e.Decode(tableMapEventVector))
+	require.Equal(t, []string{"id", "v"}, e.ColumnNameString())
+	require.Equal(t, []uint64{0}, e.PrimaryKey)
+	require.Equal(t, map[int]bool{0: true, 1: true}, e.VisibilityMap())
+}
+
+var errTableMapDecodePanic = errors.New("Decode panicked")
+
+// decodeTableMapEvent decodes data as a TABLE_MAP_EVENT body and turns a panic
+// into an error wrapping errTableMapDecodePanic.
+func decodeTableMapEvent(data []byte, tableIDSize int) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%w: %v", errTableMapDecodePanic, r)
+		}
+	}()
+	e := &TableMapEvent{tableIDSize: tableIDSize}
+	return e.Decode(data)
+}
+
+func TestTableMapEventDecodeTruncated(t *testing.T) {
+	for _, tc := range tableMapEventsFromServers {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, len(tc.data), tc.ends[len(tc.ends)-1])
+			failed := 0
+			for cut := 1; cut <= len(tc.data); cut++ {
+				n := len(tc.data) - cut
+				complete := slices.Contains(tc.ends, n)
+				// A prefix that keeps the capacity of the whole event, as the
+				// body that Parse passes to Decode keeps the checksum after it,
+				// and one without spare capacity.
+				for _, data := range [][]byte{tc.data[:n], tc.data[:n:n]} {
+					err := decodeTableMapEvent(data, 6)
+					if complete && err != nil || !complete && !errors.Is(err, io.ErrUnexpectedEOF) {
+						t.Errorf("first %d of %d bytes, capacity %d: got error %v", n, len(tc.data), cap(data), err)
+						if failed++; failed == 5 {
+							return
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestTableMapEventDecodeMalformed decodes events in which one field does not
+// fit in the rest of the event. Each must fail with an error that names the
+// field, also when the slice has spare capacity after the event.
+func TestTableMapEventDecodeMalformed(t *testing.T) {
+	const (
+		idFlags = "\x01\x00\x00\x00\x00\x00\x01\x00" // table id 1, flags 1
+		names   = "\x04test\x00\x01t\x00"
+		oneInt  = "\x01\x03\x00\x00" // one MYSQL_TYPE_LONG column, no metadata, NULL bitmap
+		valid   = idFlags + names + oneInt
+		maxUint = "\xfe\xff\xff\xff\xff\xff\xff\xff\xff" // 2^64-1, length-encoded
+	)
+
+	e := &TableMapEvent{tableIDSize: 4}
+	require.NoError(t, e.Decode([]byte("\x01\x00\x00\x00\x01\x00"+names+oneInt)))
+	require.Equal(t, uint64(1), e.TableID)
+	require.Equal(t, "t", string(e.Table))
+
+	for _, tc := range []struct {
+		name        string
+		tableIDSize int
+		data        string
+		field       string
+	}{
+		{"table id", 6, idFlags[:7], "table id and flags"},
+		{"flags after a 4-byte table id", 4, "\x01\x00\x00\x00\x01", "table id and flags"},
+		{"schema name without terminator", 6, idFlags + "\x04test", "schema name"},
+		{"table name longer than the event", 6, idFlags + "\x04test\x00\x05t\x00", "table name"},
+		{"column count", 6, idFlags + names + "\xfc\x01", "column count"},
+		{"column count 2^64-1", 6, idFlags + names + maxUint + "\x03", "column types"},
+		{"metadata length 2^64-1", 6, idFlags + names + "\x01\x03" + maxUint, "column metadata"},
+		{"VARCHAR metadata", 6, idFlags + names + "\x01\x0f\x01\x2c\x00", "metadata of column 0"},
+		{"NULL bitmap", 6, idFlags + names + "\x01\x03\x00", "NULL bitmap"},
+		{"optional field without length", 6, valid + "\x01", "optional metadata field 1"},
+		{"optional field longer than the event", 6, valid + "\x01\x02\x00", "optional metadata field 1"},
+		{"optional field length 2^64-1", 6, valid + "\x0c" + maxUint, "optional metadata field 12"},
+		{"charset", 6, valid + "\x02\x02\xfc\xff", "integer in optional metadata"},
+		{"column name", 6, valid + "\x04\x02\x05c", "column name"},
+		{"ENUM value count", 6, valid + "\x06\x02\xfe\x01", "ENUM or SET value count"},
+		{"ENUM value count 2^64-1", 6, valid + "\x06\x09" + maxUint, "ENUM or SET values"},
+		{"ENUM value missing", 6, valid + "\x06\x03\x02\x01a", "ENUM or SET value"},
+		{"SET value longer than its field", 6, valid + "\x05\x03\x01\x05a", "ENUM or SET value"},
+		{"primary key", 6, valid + "\x08\x01\xfc", "primary key"},
+		{"primary key prefix", 6, valid + "\x09\x01\x00", "primary key prefix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := len(tc.data)
+			// 4 spare bytes, like the checksum after the body that Parse
+			// passes to Decode
+			data := []byte(tc.data + "\xff\xff\xff\xff")
+			for _, d := range [][]byte{data[:n:n], data[:n]} {
+				err := decodeTableMapEvent(d, tc.tableIDSize)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF, "capacity %d", cap(d))
+				require.EqualError(t, err, "TableMapEvent: truncated "+tc.field+": unexpected EOF")
+			}
+		})
+	}
+}
+
+func TestTableMapEventDecodeCorrupted(t *testing.T) {
+	for _, tc := range tableMapEventsFromServers {
+		t.Run(tc.name, func(t *testing.T) {
+			data := make([]byte, len(tc.data))
+			failed := 0
+			for i, orig := range slices.Backward(tc.data) {
+				for _, b := range []byte{0x00, orig - 1, orig + 1, 0xfc, 0xfd, 0xfe, 0xff} {
+					copy(data, tc.data)
+					data[i] = b
+					if err := decodeTableMapEvent(data, 6); errors.Is(err, errTableMapDecodePanic) {
+						t.Errorf("byte %d set to 0x%02x: %v", i, b, err)
+						if failed++; failed == 5 {
+							return
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func FuzzTableMapEventDecode(f *testing.F) {
+	for _, tc := range tableMapEventsFromServers {
+		f.Add(tc.data)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		e := &TableMapEvent{tableIDSize: 6}
+		_ = e.Decode(data) // must not panic; errors are acceptable
+	})
 }
 
 func TestInvalidEvent(t *testing.T) {
