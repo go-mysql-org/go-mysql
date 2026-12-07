@@ -1101,11 +1101,6 @@ func (e *RowsEvent) DecodeData(pos int, data []byte) (err2 error) {
 
 	// Rows_log_event::print_verbose()
 
-	var (
-		n   int
-		err error
-	)
-
 	// Pre-allocate memory for rows: before image + (optional) after image
 	rowsLen := 1
 	if e.needBitmap2 {
@@ -1126,26 +1121,35 @@ func (e *RowsEvent) DecodeData(pos int, data []byte) (err2 error) {
 
 	// ... repeat rows until event-end
 	for pos < len(data) {
-		// Parse the first image
-		if n, err = e.decodeImage(data[pos:], e.ColumnBitmap1, rowImageType); err != nil {
+		n, err := e.decodeRow(data[pos:], rowImageType)
+		if err != nil {
 			return errors.Trace(err)
 		}
-		pos += n
-
-		// Parse the second image (for UPDATE only)
-		if e.needBitmap2 {
-			if n, err = e.decodeImage(data[pos:], e.ColumnBitmap2, EnumRowImageTypeUpdateAI); err != nil {
-				return errors.Trace(err)
-			}
-			pos += n
+		// One image can take no bytes (an after image with no columns), but a
+		// whole row cannot, or the loop would never advance.
+		if n == 0 {
+			return errors.Errorf("rows event has data after a row that takes no bytes (%s, column count %d, row offset %d, data length %d)",
+				e.eventType, e.ColumnCount, pos, len(data))
 		}
+		pos += n
 	}
 
 	return nil
 }
 
+// decodeRow decodes one row: the before image, plus the after image for
+// UPDATE events. It returns the number of bytes the row used.
+func (e *RowsEvent) decodeRow(data []byte, rowImageType EnumRowImageType) (int, error) {
+	n, err := e.decodeImage(data, e.ColumnBitmap1, rowImageType)
+	if err != nil || !e.needBitmap2 {
+		return n, err
+	}
+	m, err := e.decodeImage(data[n:], e.ColumnBitmap2, EnumRowImageTypeUpdateAI)
+	return n + m, err
+}
+
 // decodePanicError returns the error for a panic recovered in DecodeData. pos
-// is where the current row image starts in the buffer being decoded: data as
+// is where the current row starts in the buffer being decoded: data as
 // passed to DecodeData, or the decompressed row data of a MariaDB compressed
 // event. The message leaves out the event data, the decoded rows and the
 // table map, because they hold row values and errors often end up in logs.
@@ -1159,7 +1163,7 @@ func (e *RowsEvent) decodePanicError(r any, pos, dataLen int) error {
 	if e.Table != nil {
 		table = fmt.Sprintf("%q.%q", e.Table.Schema, e.Table.Table)
 	}
-	return errors.Annotatef(cause, "parse rows event panic (%s, table %s, table id %d, column count %d, row images decoded %d, row image offset %d, data length %d)",
+	return errors.Annotatef(cause, "parse rows event panic (%s, table %s, table id %d, column count %d, row images decoded %d, row offset %d, data length %d)",
 		e.eventType, table, e.TableID, e.ColumnCount, len(e.Rows), pos, dataLen)
 }
 
