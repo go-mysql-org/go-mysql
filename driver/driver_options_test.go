@@ -189,24 +189,45 @@ func TestDriverOptions_ContextCancelDuringQuery(t *testing.T) {
 		_ = conn.Close()
 	}()
 
+	const slowWithArg = "select a, b from slow where a = ?"
 	for _, tc := range []struct {
-		name string
-		args []any
+		name  string
+		query func(ctx context.Context) (*sql.Rows, error)
 	}{
-		{name: "text protocol"},
-		{name: "prepared statement", args: []any{uint64(1)}},
+		{
+			// (*Conn).QueryContext without arguments: text protocol.
+			name: "text protocol",
+			query: func(ctx context.Context) (*sql.Rows, error) {
+				return conn.QueryContext(ctx, "select * from slow;")
+			},
+		},
+		{
+			// (*Conn).QueryContext with arguments: client.Conn.Execute runs an
+			// internal prepare/execute/close.
+			name: "query with args",
+			query: func(ctx context.Context) (*sql.Rows, error) {
+				return conn.QueryContext(ctx, slowWithArg, 1)
+			},
+		},
+		{
+			// PrepareContext followed by (*stmt).QueryContext.
+			name: "prepared statement",
+			query: func(ctx context.Context) (*sql.Rows, error) {
+				stmt, err := conn.PrepareContext(ctx, slowWithArg)
+				if err != nil {
+					return nil, err
+				}
+				defer stmt.Close()
+				return stmt.QueryContext(ctx, 1)
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			query := "select * from slow;"
-			if len(tc.args) > 0 {
-				query = "select a, b from slow where a = ?"
-			}
-
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
 
 			start := time.Now()
-			rows, err := conn.QueryContext(ctx, query, tc.args...)
+			rows, err := tc.query(ctx)
 			require.Nil(t, rows)
 			require.Error(t, err)
 			// The mock server delays "slow" responses by one second.
