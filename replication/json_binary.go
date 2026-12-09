@@ -789,31 +789,34 @@ func (e *RowsEvent) decodeOneJSONDiff(data []byte, index int) (*JsonDiff, []byte
 }
 
 // jsonDiffBytes reads one length-encoded blob from a JSON diff vector.
-// A NULL length (0xfb) or a length past the buffer is ErrCorruptedJSONDiff.
+// A NULL length (0xfb), an invalid prefix (0xff), or a length past the buffer
+// is ErrCorruptedJSONDiff.
 func jsonDiffBytes(data []byte) ([]byte, []byte, error) {
 	if len(data) == 0 {
 		return nil, nil, ErrCorruptedJSONDiff
 	}
-	// LengthEncodedInt indexes past data[0] for 0xfc, 0xfd and 0xfe.
-	switch data[0] {
-	case 0xfc:
+	// LengthEncodedInt indexes past data[0] for 0xfc, 0xfd and 0xfe, and
+	// treats 0xff as 255 rather than invalid.
+	switch {
+	case data[0] <= 0xfa:
+	case data[0] == 0xfc:
 		if len(data) < 3 {
 			return nil, nil, ErrCorruptedJSONDiff
 		}
-	case 0xfd:
+	case data[0] == 0xfd:
 		if len(data) < 4 {
 			return nil, nil, ErrCorruptedJSONDiff
 		}
-	case 0xfe:
+	case data[0] == 0xfe:
 		if len(data) < 9 {
 			return nil, nil, ErrCorruptedJSONDiff
 		}
-	}
-
-	nlen, isNull, n := mysql.LengthEncodedInt(data)
-	if isNull {
+	default:
+		// 0xfb (NULL) and 0xff are not valid lengths in a JSON diff.
 		return nil, nil, ErrCorruptedJSONDiff
 	}
+
+	nlen, _, n := mysql.LengthEncodedInt(data)
 	// Compared as uint64: int(nlen) wraps for a length above MaxInt.
 	if uint64(len(data)-n) < nlen {
 		return nil, nil, ErrCorruptedJSONDiff

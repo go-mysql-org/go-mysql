@@ -895,7 +895,7 @@ const RowsEventStmtEndFlag = 0x01
 // - mysql.MYSQL_TYPE_VARCHAR: string
 // - mysql.MYSQL_TYPE_VAR_STRING: string
 // - mysql.MYSQL_TYPE_STRING: string
-// - mysql.MYSQL_TYPE_JSON: []byte / replication.JsonDiffs
+// - mysql.MYSQL_TYPE_JSON: string / []byte / replication.JsonDiffs
 // - mysql.MYSQL_TYPE_GEOMETRY: []byte
 // - mysql.MYSQL_TYPE_VECTOR: []byte
 type RowsEvent struct {

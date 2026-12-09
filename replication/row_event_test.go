@@ -1344,15 +1344,27 @@ func TestRowsEventPartialJSONDiffVector(t *testing.T) {
 		require.ErrorIs(t, err, ErrCorruptedJSONDiff)
 	})
 
-	t.Run("null length", func(t *testing.T) {
+	t.Run("invalid length prefix", func(t *testing.T) {
+		longPath := make([]byte, 255)
+		for i := range longPath {
+			longPath[i] = 'a'
+		}
+		longPathPayload := append([]byte{0x00, 0xff}, longPath...)
+		longPathPayload = append(longPathPayload, 0x03, 0x05, 0x01, 0x00)
+		longValPayload := append([]byte{0x00, 0x03, 0x24, 0x2e, 0x61, 0xff}, make([]byte, 255)...)
+
 		for _, tc := range []struct {
 			name    string
 			payload []byte
 		}{
-			// REPLACE, 0xfb path length, then an int16 value.
-			{name: "path", payload: []byte{0x00, 0xfb, 0x03, 0x05, 0x01, 0x00}},
-			// REPLACE $.a, 0xfb value length.
-			{name: "value", payload: []byte{0x00, 0x03, 0x24, 0x2e, 0x61, 0xfb}},
+			// REPLACE, 0xfb (NULL) path length, then an int16 value.
+			{name: "null path", payload: []byte{0x00, 0xfb, 0x03, 0x05, 0x01, 0x00}},
+			// REPLACE $.a, 0xfb (NULL) value length.
+			{name: "null value", payload: []byte{0x00, 0x03, 0x24, 0x2e, 0x61, 0xfb}},
+			// REPLACE, 0xff path length with 255+ bytes following (must reject 0xff itself).
+			{name: "0xff path", payload: longPathPayload},
+			// REPLACE $.a, 0xff value length with 255 bytes following.
+			{name: "0xff value", payload: longValPayload},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				data := []byte{0x01, 0x01, 0x00}
