@@ -1317,7 +1317,6 @@ func (e *RowsEvent) decodeImage(data []byte, bitmap []byte, rowImageType EnumRow
 	}
 
 	row := make([]any, e.ColumnCount)
-	unsignedMap := e.Table.UnsignedMap()
 
 	// refer: https://github.com/alibaba/canal/blob/c3e38e50e269adafdd38a48c63a1740cde304c67/dbsync/src/main/java/com/taobao/tddl/dbsync/binlog/event/RowsLogBuffer.java#L63
 	count := 0
@@ -1336,6 +1335,7 @@ func (e *RowsEvent) decodeImage(data []byte, bitmap []byte, rowImageType EnumRow
 
 	partialBitmapIndex := 0
 	nullBitmapIndex := 0
+	numericIndex := 0
 
 	for i := 0; i < int(e.ColumnCount); i++ {
 		/*
@@ -1347,6 +1347,20 @@ func (e *RowsEvent) decodeImage(data []byte, bitmap []byte, rowImageType EnumRow
 			(rowImageType == EnumRowImageTypeUpdateAI) &&
 			(e.Table.ColumnType[i] == mysql.MYSQL_TYPE_JSON) &&
 			isBitSetIncr(partialBitmap, &partialBitmapIndex)
+
+		// Likewise, the signedness bitmap has a bit for every numeric
+		// column, whether or not the column is in this image, most
+		// significant bit first. Reading the bit here gives the same
+		// result as UnsignedMap without building a map for every row
+		// image. As there, a column after the last bit is signed, and so
+		// is a column past the table map's column count, which
+		// UnsignedMap checks only after column 0.
+		isUnsigned := false
+		if numericIndex/8 < len(e.Table.SignednessBitmap) &&
+			(i == 0 || i < int(e.Table.ColumnCount)) && e.Table.IsNumericColumn(i) {
+			isUnsigned = e.Table.SignednessBitmap[numericIndex/8]&(0x80>>(numericIndex%8)) != 0
+			numericIndex++
+		}
 
 		if !isBitSet(bitmap, i) {
 			skips = append(skips, i)
@@ -1360,7 +1374,7 @@ func (e *RowsEvent) decodeImage(data []byte, bitmap []byte, rowImageType EnumRow
 
 		var n int
 		var err error
-		row[i], n, err = e.decodeValue(data[pos:], e.Table.ColumnType[i], e.Table.ColumnMeta[i], isPartial, unsignedMap[i])
+		row[i], n, err = e.decodeValue(data[pos:], e.Table.ColumnType[i], e.Table.ColumnMeta[i], isPartial, isUnsigned)
 		if err != nil {
 			return 0, err
 		}
