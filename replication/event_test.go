@@ -410,3 +410,30 @@ func TestEventErrorAs(t *testing.T) {
 		})
 	}
 }
+
+// TestEventErrorUnwrap checks that the *EventError for an event that fails to
+// decode unwraps to the decode error, and that one built without a decode
+// error unwraps to nil and prints the same.
+func TestEventErrorUnwrap(t *testing.T) {
+	parser := NewBinlogParser()
+	parser.format = &FormatDescriptionEvent{EventTypeHeaderLengths: make([]byte, TABLE_MAP_EVENT)}
+
+	// A TABLE_MAP_EVENT that ends after the table id and flags.
+	body := []byte{0x6c, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x0}
+	data := make([]byte, EventHeaderSize, EventHeaderSize+len(body))
+	data[4] = byte(TABLE_MAP_EVENT)
+	binary.LittleEndian.PutUint32(data[9:], uint32(EventHeaderSize+len(body)))
+	data = append(data, body...)
+
+	_, err := parser.Parse(data)
+	var eventErr *EventError
+	require.ErrorAs(t, err, &eventErr)
+	require.Equal(t, "TableMapEvent: truncated schema name: unexpected EOF", eventErr.Err)
+	require.EqualError(t, eventErr.Unwrap(), eventErr.Err)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	withoutCause := &EventError{Header: eventErr.Header, Err: eventErr.Err, Data: eventErr.Data}
+	require.NoError(t, withoutCause.Unwrap())
+	require.NotErrorIs(t, withoutCause, io.ErrUnexpectedEOF)
+	require.Equal(t, eventErr.Error(), withoutCause.Error())
+}
