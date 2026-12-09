@@ -200,6 +200,16 @@ type BinlogSyncerConfig struct {
 	// Negative values are invalid and are treated as 0 (GOMAXPROCS).
 	PayloadDecoderConcurrency int
 
+	// MaxTransactionPayloadUncompressedSize, if not 0, is the largest uncompressed size
+	// of a TransactionPayloadEvent (binlog_transaction_compression) that is decompressed.
+	// The size is read from the event header. A larger event fails to parse before it is
+	// decompressed: GetEvent returns an error that holds an *EventError, and
+	// errors.Is(err, ErrTransactionPayloadTooLarge) is true. Otherwise the payload is
+	// decompressed into a buffer of the header's size, allocated up front and never grown,
+	// so a payload larger than its header fails too, and the limit must be a size the
+	// process can allocate. Default 0, no limit.
+	MaxTransactionPayloadUncompressedSize uint64
+
 	// SynchronousEventHandler is used for synchronous event handling.
 	// This should not be used together with StartBackupWithHandler.
 	// If this is not nil, GetEvent does not need to be called.
@@ -276,6 +286,7 @@ func NewBinlogSyncer(cfg BinlogSyncerConfig) *BinlogSyncer {
 	b.parser.SetRenderJSONAsMySQLText(b.cfg.RenderJSONAsMySQLText)
 	b.parser.SetVerifyChecksum(b.cfg.VerifyChecksum)
 	b.parser.SetPayloadDecoderConcurrency(cfg.PayloadDecoderConcurrency)
+	b.parser.SetMaxTransactionPayloadUncompressedSize(cfg.MaxTransactionPayloadUncompressedSize)
 	b.parser.SetRowsEventDecodeFunc(b.cfg.RowsEventDecodeFunc)
 	b.parser.SetTableMapOptionalMetaDecodeFunc(b.cfg.TableMapOptionalMetaDecodeFunc)
 	b.running = false

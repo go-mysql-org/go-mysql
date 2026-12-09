@@ -1,13 +1,26 @@
 package replication
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+	"math"
+	"os"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
+
+	"github.com/go-mysql-org/go-mysql/client"
+	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/test_util"
 )
 
 // newTestTransactionPayloadEvent returns a TransactionPayloadEvent carrying
@@ -99,6 +112,7 @@ func TestBinlogParserCloneForPayloadDecode(t *testing.T) {
 	outer.SetIgnoreJSONDecodeError(true)
 	outer.SetVerifyChecksum(true) // intentionally not propagated
 	outer.SetPayloadDecoderConcurrency(7)
+	outer.SetMaxTransactionPayloadUncompressedSize(1 << 20)
 
 	inner := outer.cloneForPayloadDecode()
 
@@ -111,6 +125,7 @@ func TestBinlogParserCloneForPayloadDecode(t *testing.T) {
 	require.True(t, inner.renderJSONAsMySQLText)
 	require.True(t, inner.ignoreJSONDecodeErr)
 	require.Equal(t, 7, inner.payloadDecoderConcurrency)
+	require.Equal(t, uint64(1<<20), inner.maxTransactionPayloadUncompressedSize)
 	// Checksum verification must be off: nested events do not carry
 	// their own checksum trailers.
 	require.False(t, inner.verifyChecksum)
@@ -473,4 +488,304 @@ func TestTransactionPayloadEventDecodeFields(t *testing.T) {
 			require.Equal(t, zstdMagic, e.Payload)
 		})
 	}
+}
+
+// zstdStream compresses data into one zstd frame with no content size in the
+// frame header, as MySQL 8.0 writes every payload after the first one of a
+// connection, so the decoder learns the real size only by decompressing.
+// MySQL 8.4 puts the size in the frame header.
+func zstdStream(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := zstd.NewWriter(&buf)
+	require.NoError(t, err)
+	_, err = w.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	frame := buf.Bytes()
+	// Frame_Header_Descriptor: no Single_Segment flag, no Frame_Content_Size.
+	require.Zero(t, frame[4]&0xe0)
+	return frame
+}
+
+// heapAllocated returns how many bytes f allocates.
+func heapAllocated(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+func TestTransactionPayloadEventUncompressedSizeLimit(t *testing.T) {
+	src := newTestTransactionPayloadEvent()
+	// The fixture's header sizes are made up: its payload holds 2442 bytes,
+	// in a zstd frame with a 2 MiB window.
+	const fixtureSize = 2442
+	// 64 MiB of zeros compress to a few KiB, with and without the size in
+	// the zstd frame header.
+	zeros := make([]byte, 64<<20)
+	bomb := zstdStream(t, zeros)
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	defer enc.Close()
+	bombWithSize := enc.EncodeAll(zeros, nil)
+
+	newParser := func(limit uint64) *BinlogParser {
+		p := NewBinlogParser()
+		p.SetPayloadDecoderConcurrency(1)
+		p.SetMaxTransactionPayloadUncompressedSize(limit)
+		p.format = &src.format
+		return p
+	}
+	newEvent := func(p *BinlogParser, uncompressedSize uint64, payload []byte) *TransactionPayloadEvent {
+		e := p.newTransactionPayloadEvent()
+		e.UncompressedSize = uncompressedSize
+		e.CompressionType = ZSTD
+		e.Payload = payload
+		return e
+	}
+
+	t.Run("at the limit", func(t *testing.T) {
+		// The limit is far below the frame's window, which zstd's
+		// WithDecoderMaxMemory would refuse.
+		e := newEvent(newParser(fixtureSize), fixtureSize, src.Payload)
+		require.NoError(t, e.decodePayload())
+		require.Len(t, e.Events, 8)
+	})
+
+	t.Run("header above the limit", func(t *testing.T) {
+		p := newParser(fixtureSize - 1)
+		e := newEvent(p, fixtureSize, src.Payload)
+		require.ErrorIs(t, e.decodePayload(), ErrTransactionPayloadTooLarge)
+		require.Empty(t, e.Events)
+		// refused before a decoder was taken
+		require.Nil(t, p.decoderPool)
+	})
+
+	t.Run("high-ratio payload refused before decompressing", func(t *testing.T) {
+		p := newParser(1 << 20)
+		e := newEvent(p, 64<<20, bomb)
+		var err error
+		allocated := heapAllocated(func() { err = e.decodePayload() })
+		require.ErrorIs(t, err, ErrTransactionPayloadTooLarge)
+		require.Nil(t, p.decoderPool)
+		require.Less(t, allocated, uint64(1<<20))
+	})
+
+	t.Run("header above what can be decoded", func(t *testing.T) {
+		// The output buffer would be allocated from the header's size. zstd
+		// decodes at most 64 GiB, make panics on math.MaxInt on 64-bit
+		// platforms and above it on 32-bit ones. A header at the cap is
+		// within the limit, so only headers above it are refused here.
+		capped := min(uint64(maxTransactionPayloadDecodedSize), uint64(math.MaxInt))
+		sizes := []uint64{math.MaxUint64, maxTransactionPayloadDecodedSize + 1, capped + 1}
+		if uint64(math.MaxInt) > capped {
+			sizes = append(sizes, math.MaxInt) // 64-bit platforms
+		}
+		for _, limit := range []uint64{math.MaxUint64, math.MaxInt, maxTransactionPayloadDecodedSize + 1} {
+			p := newParser(limit)
+			require.Equal(t, capped, p.maxTransactionPayloadUncompressedSize)
+			for _, size := range sizes {
+				e := newEvent(p, size, src.Payload)
+				require.ErrorIs(t, e.decodePayload(), ErrTransactionPayloadTooLarge)
+			}
+		}
+	})
+
+	t.Run("payload larger than its header", func(t *testing.T) {
+		p := newParser(0)
+		// Without a limit the header is not trusted, nor checked.
+		e := newEvent(p, 1, src.Payload)
+		require.NoError(t, e.decodePayload())
+		require.Len(t, e.Events, 8)
+
+		// Setting the limit drops the decoder cached by the decode above.
+		p.SetMaxTransactionPayloadUncompressedSize(1 << 20)
+		require.Nil(t, p.decoderPool)
+
+		e = newEvent(p, fixtureSize-1, src.Payload)
+		require.ErrorIs(t, e.decodePayload(), zstd.ErrDecoderSizeExceeded)
+
+		for _, payload := range [][]byte{bomb, bombWithSize} {
+			e = newEvent(p, 1024, payload)
+			var err error
+			allocated := heapAllocated(func() { err = e.decodePayload() })
+			require.ErrorIs(t, err, zstd.ErrDecoderSizeExceeded)
+			require.NotErrorIs(t, err, ErrTransactionPayloadTooLarge)
+			require.Less(t, allocated, uint64(1<<20))
+		}
+	})
+
+	t.Run("through Parse", func(t *testing.T) {
+		p := newParser(1 << 20)
+		var body []byte
+		for _, f := range []struct{ typ, value uint64 }{
+			{OTW_PAYLOAD_SIZE_FIELD, uint64(len(bomb))},
+			{OTW_PAYLOAD_COMPRESSION_TYPE_FIELD, ZSTD},
+			{OTW_PAYLOAD_UNCOMPRESSED_SIZE_FIELD, 64 << 20},
+		} {
+			v := mysql.PutLengthEncodedInt(f.value)
+			body = append(body, byte(f.typ), byte(len(v)))
+			body = append(body, v...)
+		}
+		body = append(body, OTW_PAYLOAD_HEADER_END_MARK)
+		body = append(body, bomb...)
+		// The fixture's format has CRC32 checksums.
+		size := EventHeaderSize + len(body) + BinlogChecksumLength
+		data := make([]byte, EventHeaderSize, size)
+		data[4] = byte(TRANSACTION_PAYLOAD_EVENT)
+		binary.LittleEndian.PutUint32(data[9:], uint32(size))
+		data = append(data, body...)
+		data = binary.LittleEndian.AppendUint32(data, crc32.ChecksumIEEE(data))
+
+		// Parse returns the error inside an *EventError, which unwraps to it.
+		_, err := p.Parse(data)
+		require.ErrorIs(t, err, ErrTransactionPayloadTooLarge)
+		var eventErr *EventError
+		require.ErrorAs(t, err, &eventErr)
+		require.Equal(t, TRANSACTION_PAYLOAD_EVENT, eventErr.Header.EventType)
+		require.Contains(t, eventErr.Err, ErrTransactionPayloadTooLarge.Error())
+		require.Nil(t, p.decoderPool)
+	})
+
+	t.Run("BinlogSyncerConfig", func(t *testing.T) {
+		b := NewBinlogSyncer(BinlogSyncerConfig{ServerID: 1, MaxTransactionPayloadUncompressedSize: 1 << 20})
+		defer b.Close()
+		require.Equal(t, uint64(1<<20), b.parser.maxTransactionPayloadUncompressedSize)
+	})
+}
+
+// TestTransactionPayloadUncompressedSizeLimitServer reads transactions that a
+// real server compressed (binlog_transaction_compression) through a
+// BinlogSyncer with MaxTransactionPayloadUncompressedSize. Skips unless a
+// MySQL 8.0.20+ server with a row-based binlog is reachable.
+func TestTransactionPayloadUncompressedSizeLimitServer(t *testing.T) {
+	host, port := *test_util.MysqlHost, *test_util.MysqlPort
+	password := os.Getenv("MYSQL_PASSWORD")
+
+	c, err := client.Connect(fmt.Sprintf("%s:%s", host, port), "root", password, "")
+	if err != nil {
+		t.Skip(err.Error())
+	}
+	defer c.Close()
+
+	res, err := c.Execute("SELECT VERSION(), @@log_bin, @@binlog_format")
+	require.NoError(t, err)
+	version, err := res.GetString(0, 0)
+	require.NoError(t, err)
+	if strings.Contains(version, "MariaDB") {
+		t.Skip("requires MySQL binlog transaction compression")
+	}
+	if eq, err := c.CompareServerVersion("8.0.20"); err != nil || eq < 0 {
+		t.Skipf("binlog transaction compression needs MySQL 8.0.20, got %s", version)
+	}
+	logBin, err := res.GetInt(0, 1)
+	require.NoError(t, err)
+	format, err := res.GetString(0, 2)
+	require.NoError(t, err)
+	if logBin != 1 || format != "ROW" {
+		t.Skipf("need a row-based binlog, got log_bin=%d binlog_format=%s", logBin, format)
+	}
+
+	for _, q := range []string{
+		"CREATE DATABASE IF NOT EXISTS test",
+		"USE test",
+		"DROP TABLE IF EXISTS test_payload_limit",
+		"CREATE TABLE test_payload_limit (id INT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB",
+		"SET SESSION binlog_transaction_compression = ON",
+	} {
+		_, err = c.Execute(q)
+		require.NoError(t, err, q)
+	}
+
+	pos, err := binlogPosition(c)
+	require.NoError(t, err)
+
+	// A small transaction, then 4 MiB of row data that compresses to a few
+	// hundred bytes.
+	for _, q := range []string{
+		"INSERT INTO test_payload_limit VALUES (1, 'small')",
+		"INSERT INTO test_payload_limit VALUES (2, REPEAT('a', 4 << 20))",
+	} {
+		_, err = c.Execute(q)
+		require.NoError(t, err, q)
+	}
+
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	require.NoError(t, err)
+
+	// readPayloads returns the next two TransactionPayloadEvents from pos, or
+	// those before an error.
+	readPayloads := func(limit uint64) ([]*TransactionPayloadEvent, error) {
+		syncer := NewBinlogSyncer(BinlogSyncerConfig{
+			ServerID:                              1002,
+			Flavor:                                mysql.MySQLFlavor,
+			Host:                                  host,
+			Port:                                  uint16(portNum),
+			User:                                  "root",
+			Password:                              password,
+			MaxTransactionPayloadUncompressedSize: limit,
+		})
+		defer syncer.Close()
+
+		streamer, err := syncer.StartSync(pos)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		var payloads []*TransactionPayloadEvent
+		add := func(ev *BinlogEvent) {
+			if tpe, ok := ev.Event.(*TransactionPayloadEvent); ok {
+				payloads = append(payloads, tpe)
+			}
+		}
+		for len(payloads) < 2 {
+			ev, err := streamer.GetEvent(ctx)
+			if err != nil {
+				// GetEvent can return the error before events
+				// that were queued ahead of it.
+				for _, ev := range streamer.DumpEvents() {
+					add(ev)
+				}
+				return payloads, err
+			}
+			add(ev)
+		}
+		return payloads, nil
+	}
+
+	payloads, err := readPayloads(0)
+	require.NoError(t, err)
+	small, large := payloads[0], payloads[1]
+	t.Logf("%s: payloads of %d and %d bytes, %d and %d uncompressed",
+		version, small.Size, large.Size, small.UncompressedSize, large.UncompressedSize)
+	require.Greater(t, large.UncompressedSize, uint64(4<<20))
+	require.Less(t, large.Size, uint64(1<<20))
+	for _, tpe := range payloads {
+		// The limit trusts the header's size, so it must match what the
+		// payload decompresses to.
+		var n uint64
+		for _, inner := range tpe.Events {
+			n += uint64(inner.Header.EventSize)
+		}
+		require.Equal(t, tpe.UncompressedSize, n)
+	}
+
+	// Exactly at the limit, as the decoder writes into a buffer of the size
+	// in the header.
+	payloads, err = readPayloads(large.UncompressedSize)
+	require.NoError(t, err)
+	require.Len(t, payloads[1].Events, len(large.Events))
+
+	// Under a limit of the small transaction's size, it decodes and the
+	// large one is refused.
+	payloads, err = readPayloads(small.UncompressedSize)
+	require.ErrorIs(t, err, ErrTransactionPayloadTooLarge)
+	var eventErr *EventError
+	require.ErrorAs(t, err, &eventErr)
+	require.Equal(t, TRANSACTION_PAYLOAD_EVENT, eventErr.Header.EventType)
+	require.Len(t, payloads, 1)
+	require.Len(t, payloads[0].Events, len(small.Events))
 }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/go-mysql-org/go-mysql/mysql"
 )
 
@@ -27,6 +29,13 @@ const (
 	ZSTD = 0
 	NONE = 255
 )
+
+// ErrTransactionPayloadTooLarge is returned by TransactionPayloadEvent.Decode for
+// an event whose header gives an uncompressed size above the parser's limit, see
+// BinlogSyncerConfig.MaxTransactionPayloadUncompressedSize. BinlogParser and
+// BinlogStreamer return it inside an *EventError, and errors.Is matches it
+// there too.
+var ErrTransactionPayloadTooLarge = errors.New("transaction payload uncompressed size exceeds the limit")
 
 type TransactionPayloadEvent struct {
 	format FormatDescriptionEvent
@@ -167,6 +176,12 @@ func (e *TransactionPayloadEvent) decodePayload() error {
 			e.CompressionType, e.compressionType())
 	}
 
+	// Refuse before decompressing anything.
+	limit := e.parent.maxTransactionPayloadUncompressedSize
+	if limit > 0 && e.UncompressedSize > limit {
+		return fmt.Errorf("%w: %d bytes, limit %d", ErrTransactionPayloadTooLarge, e.UncompressedSize, limit)
+	}
+
 	// The parser caches one zstd decoder across events instead of
 	// building a new decoder per event; getPayloadDecoder reports
 	// creation errors.
@@ -174,11 +189,21 @@ func (e *TransactionPayloadEvent) decodePayload() error {
 	if err != nil {
 		return err
 	}
-	payloadUncompressed, err := decoder.DecodeAll(e.Payload, nil)
+	// With a limit, the decoder writes at most cap(dst) bytes, so a
+	// header that understates the size cannot get past the check above.
+	var dst []byte
+	if limit > 0 {
+		dst = make([]byte, 0, e.UncompressedSize)
+	}
+	payloadUncompressed, err := decoder.DecodeAll(e.Payload, dst)
 	if err != nil {
 		// Be conservative: close and drop the decoder instead of
 		// returning it to the cache.
 		decoder.Close()
+		if limit > 0 && errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+			return fmt.Errorf("TransactionPayloadEvent: payload is larger than the %d bytes in its header: %w",
+				e.UncompressedSize, err)
+		}
 		return err
 	}
 	e.parent.putPayloadDecoder(decoder)

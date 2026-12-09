@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"sync/atomic"
 	"time"
@@ -43,6 +44,8 @@ type BinlogParser struct {
 	verifyChecksum           bool
 
 	payloadDecoderConcurrency int
+
+	maxTransactionPayloadUncompressedSize uint64
 
 	// decoderPool caches the zstd decoder used to decompress
 	// TransactionPayloadEvent payloads. decodePayload runs on the
@@ -278,7 +281,13 @@ func (p *BinlogParser) getPayloadDecoder() (*zstd.Decoder, error) {
 
 	concurrency := p.payloadDecoderConcurrency
 	concurrency = max(concurrency, 0)
-	d, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(concurrency))
+	opts := []zstd.DOption{zstd.WithDecoderConcurrency(concurrency)}
+	if p.maxTransactionPayloadUncompressedSize > 0 {
+		// decodePayload sizes the output from the checked header, and
+		// the decoder must not grow it.
+		opts = append(opts, zstd.WithDecodeAllCapLimit(true))
+	}
+	d, err := zstd.NewReader(nil, opts...)
 	if err != nil {
 		return nil, errors.Wrapf(err, "create zstd payload decoder with concurrency %d", concurrency)
 	}
@@ -318,6 +327,26 @@ func (p *BinlogParser) SetPayloadDecoderConcurrency(concurrency int) {
 	p.payloadDecoderConcurrency = concurrency
 }
 
+// maxTransactionPayloadDecodedSize is the most the zstd decoder decompresses
+// (its default WithDecoderMaxMemory), so a larger payload fails to decode with
+// or without a limit.
+const maxTransactionPayloadDecodedSize = 64 << 30
+
+// SetMaxTransactionPayloadUncompressedSize sets the largest uncompressed size
+// of a TransactionPayloadEvent that is decompressed. Zero means no limit. A
+// limit above 64 GiB, the most the zstd decoder decompresses, is treated as
+// 64 GiB, and on 32-bit platforms a limit above math.MaxInt as math.MaxInt.
+// See BinlogSyncerConfig.MaxTransactionPayloadUncompressedSize.
+func (p *BinlogParser) SetMaxTransactionPayloadUncompressedSize(size uint64) {
+	// decodePayload allocates the header's size up front. make panics on
+	// a size above math.MaxInt (32-bit platforms) or above what it can
+	// ever allocate (64-bit platforms, e.g. math.MaxInt), so a larger
+	// header is refused instead. A header at the limit is still allocated.
+	p.maxTransactionPayloadUncompressedSize = min(size, maxTransactionPayloadDecodedSize, math.MaxInt)
+	// A cached decoder was built for the previous setting.
+	p.Close()
+}
+
 func (p *BinlogParser) SetRowsEventDecodeFunc(rowsEventDecodeFunc func(*RowsEvent, []byte) error) {
 	p.rowsEventDecodeFunc = rowsEventDecodeFunc
 }
@@ -345,6 +374,7 @@ func (p *BinlogParser) cloneForPayloadDecode() *BinlogParser {
 	// verifyChecksum is intentionally left at the zero value: nested
 	// events do not carry their own checksum trailers.
 	inner.payloadDecoderConcurrency = p.payloadDecoderConcurrency
+	inner.maxTransactionPayloadUncompressedSize = p.maxTransactionPayloadUncompressedSize
 	inner.rowsEventDecodeFunc = p.rowsEventDecodeFunc
 	inner.tableMapOptionalMetaDecodeFunc = p.tableMapOptionalMetaDecodeFunc
 	return inner
@@ -473,7 +503,7 @@ func (p *BinlogParser) parseEvent(h *EventHeader, data []byte, rawData []byte) (
 	}
 
 	if err != nil {
-		return nil, &EventError{h, err.Error(), data}
+		return nil, &EventError{Header: h, Err: err.Error(), Data: data, err: err}
 	}
 
 	if te, ok := e.(*TableMapEvent); ok {
