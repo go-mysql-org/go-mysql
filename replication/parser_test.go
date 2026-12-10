@@ -139,9 +139,9 @@ func TestRowsEventDecodeImageWithEmptyJSON(t *testing.T) {
 	row := e.Rows[0]
 	require.Equal(t, int32(994294), row[0])
 	require.Equal(t, int32(38842347), row[1])
-	require.Equal(t, []byte{}, row[2]) // empty json
-	require.Equal(t, []byte{}, row[3]) // empty json
-	require.Equal(t, []byte{}, row[4]) // empty json
+	require.Equal(t, JsonDiffs{}, row[2]) // empty partial json
+	require.Equal(t, JsonDiffs{}, row[3]) // empty partial json
+	require.Equal(t, JsonDiffs{}, row[4]) // empty partial json
 	require.Equal(t, int32(4404), row[7])
 }
 

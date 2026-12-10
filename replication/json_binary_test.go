@@ -808,11 +808,11 @@ func TestJSONPartialBinaryInvalidValue(t *testing.T) {
 	}{
 		{
 			value: []byte{JSONB_SMALL_ARRAY, 0x01, 0x00, 0x0b, 0x00, JSONB_SMALL_ARRAY, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00},
-			err:   "cannot read json diff value (op Replace, 12 bytes): invalid value offset 0, must be within [7, 11)",
+			err:   "cannot read json diff value (diff 0, op Replace, 12 bytes): invalid value offset 0, must be within [7, 11)",
 		},
 		{
 			value: jsonbNestedArrays(jsonbMaxDepth + 1),
-			err:   "cannot read json diff value (op Replace, 7005 bytes): JSON document is nested deeper than 1000 levels",
+			err:   "cannot read json diff value (diff 0, op Replace, 7005 bytes): JSON document is nested deeper than 1000 levels",
 		},
 	} {
 		// JSON_REPLACE(j, '$.a', value)
@@ -823,9 +823,9 @@ func TestJSONPartialBinaryInvalidValue(t *testing.T) {
 		_, err := (&RowsEvent{}).decodeJSONPartialBinary(diff)
 		require.EqualError(t, err, tc.err)
 
-		d, err := (&RowsEvent{ignoreJSONDecodeErr: true}).decodeJSONPartialBinary(diff)
+		diffs, err := (&RowsEvent{ignoreJSONDecodeErr: true}).decodeJSONPartialBinary(diff)
 		require.NoError(t, err)
-		require.Equal(t, "null", d.Value)
+		require.Equal(t, JsonDiffs{{Op: JsonDiffOperationReplace, Path: "$.a", Value: "null"}}, diffs)
 	}
 }
 
