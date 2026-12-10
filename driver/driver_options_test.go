@@ -176,6 +176,71 @@ func TestDriverOptions_ReadTimeout(t *testing.T) {
 	conn.Close()
 }
 
+// TestDriverOptions_ContextCancelDuringQuery cancels a statement while its
+// response is pending. The context watcher must interrupt the in-flight I/O
+// without mutating packet state owned by the active operation; run with -race.
+func TestDriverOptions_ContextCancelDuringQuery(t *testing.T) {
+	srv := createMockServer(t)
+	defer srv.Stop()
+
+	conn, err := sql.Open("mysql", "root@127.0.0.1:3307/test?retries=off")
+	require.NoError(t, err)
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	const slowWithArg = "select a, b from slow where a = ?"
+	for _, tc := range []struct {
+		name  string
+		query func(ctx context.Context) (*sql.Rows, error)
+	}{
+		{
+			// (*Conn).QueryContext without arguments: text protocol.
+			name: "text protocol",
+			query: func(ctx context.Context) (*sql.Rows, error) {
+				return conn.QueryContext(ctx, "select * from slow;")
+			},
+		},
+		{
+			// (*Conn).QueryContext with arguments: client.Conn.Execute runs an
+			// internal prepare/execute/close.
+			name: "query with args",
+			query: func(ctx context.Context) (*sql.Rows, error) {
+				return conn.QueryContext(ctx, slowWithArg, 1)
+			},
+		},
+		{
+			// PrepareContext followed by (*stmt).QueryContext.
+			name: "prepared statement",
+			query: func(ctx context.Context) (*sql.Rows, error) {
+				stmt, err := conn.PrepareContext(ctx, slowWithArg)
+				if err != nil {
+					return nil, err
+				}
+				defer stmt.Close()
+				return stmt.QueryContext(ctx, 1)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+
+			start := time.Now()
+			rows, err := tc.query(ctx)
+			require.Nil(t, rows)
+			require.Error(t, err)
+			// The mock server delays "slow" responses by one second.
+			require.Less(t, time.Since(start), 900*time.Millisecond)
+
+			// The pool must discard the interrupted connection and serve the next query.
+			rows, err = conn.QueryContext(context.Background(), "select * from fast;")
+			require.NoError(t, err)
+			require.NoError(t, rows.Close())
+		})
+	}
+}
+
 func TestDriverOptions_writeTimeout(t *testing.T) {
 	srv := createMockServer(t)
 	defer srv.Stop()
