@@ -3,6 +3,7 @@ package replication
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"hash/crc32"
 	"testing"
@@ -289,5 +290,77 @@ func TestParseEventTooShortForChecksum(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// TestParsePartialUpdateRowsEvent parses events that MySQL 8.4.8 and 9.7.4
+// wrote with binlog_row_image=MINIMAL and binlog_row_value_options=PARTIAL_JSON
+// for:
+//
+//	CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(16), j JSON);
+//	INSERT INTO t VALUES (1, 'a', '{"a": 1, "b": "x"}');
+//	UPDATE t SET v = 'b' WHERE id = 1;
+//	UPDATE t SET j = JSON_SET(j, '$.a', 2) WHERE id = 1;
+//
+// Both UPDATEs are written as PARTIAL_UPDATE_ROWS_EVENT, also the first one,
+// which changes no JSON column.
+func TestParsePartialUpdateRowsEvent(t *testing.T) {
+	testcases := []struct {
+		server string
+		events []string
+	}{
+		{
+			server: "8.4.8",
+			events: []string{
+				// FORMAT_DESCRIPTION_EVENT
+				"9a61106b0f010000007b0000000000000000000400382e342e380000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000013000d0008000000000400040000006300041a08000000000000020000000a0a0a2a2a001234000a28000001aa38c634",
+				// TABLE_MAP_EVENT and PARTIAL_UPDATE_ROWS_EVENT of UPDATE t SET v = 'b' WHERE id = 1
+				"da61106b13010000003d000000e811000000005b000000000001000874657374313235320001740003030ff503400004060101000203fcff005cbce309",
+				"da61106b27010000002d0000001512000000005b0000000000010002000301020001000000000001621021f2e9",
+				// TABLE_MAP_EVENT and PARTIAL_UPDATE_ROWS_EVENT of UPDATE t SET j = JSON_SET(j, '$.a', 2) WHERE id = 1
+				"da61106b13010000003d0000006313000000005b000000000001000874657374313235320001740003030ff503400004060101000203fcff0000a4bdbd",
+				"da61106b2701000000390000009c13000000005b0000000000010002000301040001000000010100090000000003242e61030502003cd8979f",
+			},
+		},
+		{
+			server: "9.7.4",
+			events: []string{
+				// FORMAT_DESCRIPTION_EVENT
+				"9a61106b0f010000007b0000000000000000000400392e372e340000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000013000d0008000000000400040000006300041a08000000000000020000000a0a0a2a2a001234000a28000001819ad038",
+				// TABLE_MAP_EVENT and PARTIAL_UPDATE_ROWS_EVENT of UPDATE t SET v = 'b' WHERE id = 1
+				"dd61106b13010000003d000000e811000000005b000000000001000874657374313235320001740003030ff503400004060101000203fcff006083b742",
+				"dd61106b27010000002d0000001512000000005b0000000000110002000301020001000000000001622ae620fa",
+				// TABLE_MAP_EVENT and PARTIAL_UPDATE_ROWS_EVENT of UPDATE t SET j = JSON_SET(j, '$.a', 2) WHERE id = 1
+				"dd61106b13010000003d0000006313000000005b000000000001000874657374313235320001740003030ff503400004060101000203fcff003c9be9f6",
+				"dd61106b2701000000390000009c13000000005b0000000000110002000301040001000000010100090000000003242e61030502006a1eb227",
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		parser := NewBinlogParser()
+		parser.SetVerifyChecksum(true)
+
+		var rows []*RowsEvent
+		for _, s := range tc.events {
+			data, err := hex.DecodeString(s)
+			require.NoError(t, err)
+			e, err := parser.Parse(data)
+			require.NoError(t, err, tc.server)
+			if re, ok := e.Event.(*RowsEvent); ok {
+				require.Equal(t, PARTIAL_UPDATE_ROWS_EVENT, e.Header.EventType, tc.server)
+				require.Equal(t, EnumRowsEventTypePartialUpdate, re.Type(), tc.server)
+				require.Equal(t, "partial update", re.Type().String(), tc.server)
+				rows = append(rows, re)
+			}
+		}
+		require.Len(t, rows, 2, tc.server)
+
+		// The VARCHAR update holds no JSON diff, the JSON update holds one.
+		require.Equal(t, [][]any{{int32(1), nil, nil}, {nil, "b", nil}}, rows[0].Rows, tc.server)
+		require.Len(t, rows[1].Rows, 2, tc.server)
+		require.Equal(t, []any{int32(1), nil, nil}, rows[1].Rows[0], tc.server)
+		require.Nil(t, rows[1].Rows[1][1], tc.server)
+		require.Contains(t, fmt.Sprint(rows[1].Rows[1][2]), "json_diff(op:Replace path:$.a value:2)", tc.server)
 	}
 }
