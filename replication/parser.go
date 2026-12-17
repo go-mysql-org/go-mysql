@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -43,6 +44,19 @@ type BinlogParser struct {
 	verifyChecksum           bool
 
 	payloadDecoderConcurrency int
+
+	deferTransactionPayloadDecoding bool
+	payloadDecoderMaxWindowSize     uint64
+
+	// deferredDecoders holds idle zstd decoders for
+	// TransactionPayloadEvent.DecodeEvents with deferred decoding, so that
+	// each call does not allocate a new window. DecodeEvents runs on any
+	// goroutine, so it is a sync.Pool; the parser's events share it through
+	// their copy of its options. Its decoders run synchronously (concurrency
+	// 1) and start no goroutines, so the GC reclaims them without Close.
+	// SetPayloadDecoderMaxWindowSize drops it, so that a decoder is reused
+	// only with the limit it was built with. Decode creates it.
+	deferredDecoders *sync.Pool
 
 	// decoderPool caches the zstd decoder used to decompress
 	// TransactionPayloadEvent payloads. decodePayload runs on the
@@ -313,9 +327,61 @@ func (p *BinlogParser) putPayloadDecoder(d *zstd.Decoder) {
 
 // SetPayloadDecoderConcurrency sets the concurrency for zstd decoders
 // used to decompress TransactionPayloadEvent payloads. Zero means the
-// zstd default (GOMAXPROCS); negative values are treated as zero.
+// zstd default (GOMAXPROCS); negative values are treated as zero. It does
+// not apply to deferred decoding, whose decoders use 1.
 func (p *BinlogParser) SetPayloadDecoderConcurrency(concurrency int) {
 	p.payloadDecoderConcurrency = concurrency
+}
+
+// SetDeferTransactionPayloadDecoding makes the parser leave the events in a
+// TransactionPayloadEvent compressed: Decode reads only Size,
+// UncompressedSize, CompressionType and Payload, and Events stays empty.
+// TransactionPayloadEvent.DecodeEvents then decodes the events, one at a
+// time, without holding the whole transaction in memory. The default, false,
+// decodes them into Events.
+func (p *BinlogParser) SetDeferTransactionPayloadDecoding(enabled bool) {
+	p.deferTransactionPayloadDecoding = enabled
+}
+
+// SetPayloadDecoderMaxWindowSize sets the largest zstd window that
+// TransactionPayloadEvent.DecodeEvents accepts with deferred decoding: it
+// holds about one window in memory. 0 means zstd's default of 512 MiB. A
+// payload whose frame needs a larger window fails to decode. zstd rejects
+// sizes below 1 KiB, and DecodeEvents then fails.
+func (p *BinlogParser) SetPayloadDecoderMaxWindowSize(size uint64) {
+	p.payloadDecoderMaxWindowSize = size
+	p.deferredDecoders = nil
+}
+
+// getDeferredDecoder returns an idle decoder from deferredDecoders, or a new
+// one, for TransactionPayloadEvent.DecodeEvents with deferred decoding.
+func (p *BinlogParser) getDeferredDecoder() (*zstd.Decoder, error) {
+	if p.deferredDecoders != nil {
+		if d, ok := p.deferredDecoders.Get().(*zstd.Decoder); ok {
+			return d, nil
+		}
+	}
+	opts := []zstd.DOption{zstd.WithDecoderConcurrency(1)}
+	if p.payloadDecoderMaxWindowSize > 0 {
+		opts = append(opts, zstd.WithDecoderMaxWindow(p.payloadDecoderMaxWindowSize))
+	}
+	d, err := zstd.NewReader(nil, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("TransactionPayloadEvent: create zstd decoder: %w", err)
+	}
+	return d, nil
+}
+
+// putDeferredDecoder returns a decoder that decoded a payload without error
+// to deferredDecoders. After an error, close the decoder instead.
+func (p *BinlogParser) putDeferredDecoder(d *zstd.Decoder) {
+	if p.deferredDecoders == nil {
+		d.Close()
+		return
+	}
+	// Drop the reference to the payload.
+	_ = d.Reset(nil)
+	p.deferredDecoders.Put(d)
 }
 
 func (p *BinlogParser) SetRowsEventDecodeFunc(rowsEventDecodeFunc func(*RowsEvent, []byte) error) {
@@ -345,6 +411,9 @@ func (p *BinlogParser) cloneForPayloadDecode() *BinlogParser {
 	// verifyChecksum is intentionally left at the zero value: nested
 	// events do not carry their own checksum trailers.
 	inner.payloadDecoderConcurrency = p.payloadDecoderConcurrency
+	inner.deferTransactionPayloadDecoding = p.deferTransactionPayloadDecoding
+	inner.payloadDecoderMaxWindowSize = p.payloadDecoderMaxWindowSize
+	inner.deferredDecoders = p.deferredDecoders
 	inner.rowsEventDecodeFunc = p.rowsEventDecodeFunc
 	inner.tableMapOptionalMetaDecodeFunc = p.tableMapOptionalMetaDecodeFunc
 	return inner
