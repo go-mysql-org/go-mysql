@@ -3,6 +3,7 @@ package replication
 import (
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -99,6 +100,8 @@ func TestBinlogParserCloneForPayloadDecode(t *testing.T) {
 	outer.SetIgnoreJSONDecodeError(true)
 	outer.SetVerifyChecksum(true) // intentionally not propagated
 	outer.SetPayloadDecoderConcurrency(7)
+	outer.SetDeferTransactionPayloadDecoding(true)
+	outer.SetPayloadDecoderMaxWindowSize(1 << 20)
 
 	inner := outer.cloneForPayloadDecode()
 
@@ -111,6 +114,8 @@ func TestBinlogParserCloneForPayloadDecode(t *testing.T) {
 	require.True(t, inner.renderJSONAsMySQLText)
 	require.True(t, inner.ignoreJSONDecodeErr)
 	require.Equal(t, 7, inner.payloadDecoderConcurrency)
+	require.True(t, inner.deferTransactionPayloadDecoding)
+	require.Equal(t, uint64(1<<20), inner.payloadDecoderMaxWindowSize)
 	// Checksum verification must be off: nested events do not carry
 	// their own checksum trailers.
 	require.False(t, inner.verifyChecksum)
@@ -120,6 +125,10 @@ func TestBinlogParserCloneForPayloadDecode(t *testing.T) {
 	// clones never decode transaction payloads, so they carry no
 	// decoder pool
 	require.Nil(t, inner.decoderPool)
+	// The pool for deferred decoding is shared with the parser's events,
+	// through their copy of its options.
+	outer.deferredDecoders = new(sync.Pool)
+	require.Same(t, outer.deferredDecoders, outer.cloneForPayloadDecode().deferredDecoders)
 }
 
 // TestNewTransactionPayloadEventInheritsParent verifies that events
