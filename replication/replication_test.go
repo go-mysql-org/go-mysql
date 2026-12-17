@@ -583,6 +583,38 @@ func (t *testSyncerSuite) testReconnectKeepsOneDump() {
 	}
 }
 
+func (t *testSyncerSuite) TestMysqlCloseKillsLastDump() {
+	t.setupTest(mysql.MySQLFlavor)
+	t.testCloseKillsLastDump()
+}
+
+func (t *testSyncerSuite) TestMariadbCloseKillsLastDump() {
+	t.setupTest(mysql.MariaDBFlavor)
+	t.testCloseKillsLastDump()
+}
+
+// testCloseKillsLastDump checks that Close, reaching the server the dump is
+// on, kills the dump connection. The cases where it must not are tested
+// against a fake server in binlogsyncer_close_test.go.
+func (t *testSyncerSuite) testCloseKillsLastDump() {
+	rec := new(queryRecorder)
+	cfg := t.b.cfg
+	cfg.ServerID = 203
+	cfg.Dialer = rec.dial
+	b := NewBinlogSyncer(cfg)
+	t.T().Cleanup(b.Close)
+
+	s, err := b.StartSync(t.binlogPosition())
+	require.NoError(t.T(), err)
+	t.waitForStart(s)
+
+	id := dumpConnectionID(b)
+	b.Close()
+	require.Len(t.T(), rec.queriesWith("KILL"), 1)
+	require.Len(t.T(), rec.queriesWith(fmt.Sprintf("KILL %d", id)), 1)
+	t.waitForDumps(map[uint32]bool{id: true}, nil)
+}
+
 // waitForStart waits for the first event of s: the dump has started, and the
 // syncer knows the position to resume from.
 func (t *testSyncerSuite) waitForStart(s *BinlogStreamer) {
