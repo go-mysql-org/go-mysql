@@ -994,7 +994,7 @@ const RowsEventStmtEndFlag = 0x01
 // - mysql.MYSQL_TYPE_VARCHAR: string
 // - mysql.MYSQL_TYPE_VAR_STRING: string
 // - mysql.MYSQL_TYPE_STRING: string
-// - mysql.MYSQL_TYPE_JSON: []byte / *replication.JsonDiff
+// - mysql.MYSQL_TYPE_JSON: string / []byte / replication.JsonDiffs
 // - mysql.MYSQL_TYPE_GEOMETRY: []byte
 // - mysql.MYSQL_TYPE_VECTOR: []byte
 type RowsEvent struct {
@@ -1064,6 +1064,12 @@ const (
 	EnumRowsEventTypeInsert
 	EnumRowsEventTypeUpdate
 	EnumRowsEventTypeDelete
+	// EnumRowsEventTypePartialUpdate is a PARTIAL_UPDATE_ROWS_EVENT. MySQL
+	// writes it instead of UPDATE_ROWS_EVENT for every row-based UPDATE
+	// while binlog_row_value_options=PARTIAL_JSON is set, also for an UPDATE
+	// that changes no JSON column. A JSON column in its after images can
+	// hold a JSON diff instead of the full document.
+	EnumRowsEventTypePartialUpdate
 )
 
 func (t EnumRowsEventType) String() string {
@@ -1074,6 +1080,8 @@ func (t EnumRowsEventType) String() string {
 		return "update"
 	case EnumRowsEventTypeDelete:
 		return "delete"
+	case EnumRowsEventTypePartialUpdate:
+		return "partial update"
 	default:
 		return fmt.Sprintf("unknown (%d)", t)
 	}
@@ -1274,6 +1282,9 @@ func (e *RowsEvent) Decode(data []byte) error {
 	return e.DecodeData(pos, data)
 }
 
+// Type returns the operation that triggered the event. A
+// PARTIAL_UPDATE_ROWS_EVENT returns EnumRowsEventTypePartialUpdate, not
+// EnumRowsEventTypeUpdate.
 func (e *RowsEvent) Type() EnumRowsEventType {
 	switch e.eventType {
 	case WRITE_ROWS_EVENTv0, WRITE_ROWS_EVENTv1, WRITE_ROWS_EVENTv2, MARIADB_WRITE_ROWS_COMPRESSED_EVENT_V1:
@@ -1282,6 +1293,8 @@ func (e *RowsEvent) Type() EnumRowsEventType {
 		return EnumRowsEventTypeUpdate
 	case DELETE_ROWS_EVENTv0, DELETE_ROWS_EVENTv1, DELETE_ROWS_EVENTv2, MARIADB_DELETE_ROWS_COMPRESSED_EVENT_V1:
 		return EnumRowsEventTypeDelete
+	case PARTIAL_UPDATE_ROWS_EVENT:
+		return EnumRowsEventTypePartialUpdate
 	default:
 		return EnumRowsEventTypeUnknown
 	}
@@ -1585,33 +1598,33 @@ func (e *RowsEvent) decodeValue(data []byte, tp byte, meta uint16, isPartial boo
 		length = int(mysql.FixedLengthInt(data[0:meta]))
 		n = length + int(meta)
 
-		/*
-		   See https://github.com/mysql/mysql-server/blob/7b6fb0753b428537410f5b1b8dc60e5ccabc9f70/sql-common/json_binary.cc#L1077
+		// A partial value is a diff vector, including one with no diffs.
+		// Check it before the empty-document branch, which returns []byte{}.
+		if isPartial {
+			var diffs JsonDiffs
+			diffs, err = e.decodeJSONPartialBinary(data[meta:n])
+			if err == nil {
+				v = diffs
+			}
+		} else if length == 0 {
+			/*
+			   See https://github.com/mysql/mysql-server/blob/7b6fb0753b428537410f5b1b8dc60e5ccabc9f70/sql-common/json_binary.cc#L1077
 
-		   Each document should start with a one-byte type specifier, so an
-		   empty document is invalid according to the format specification.
-		   Empty documents may appear due to inserts using the IGNORE keyword
-		   or with non-strict SQL mode, which will insert an empty string if
-		   the value NULL is inserted into a NOT NULL column. We choose to
-		   interpret empty values as the JSON null literal.
+			   Each document should start with a one-byte type specifier, so an
+			   empty document is invalid according to the format specification.
+			   Empty documents may appear due to inserts using the IGNORE keyword
+			   or with non-strict SQL mode, which will insert an empty string if
+			   the value NULL is inserted into a NOT NULL column. We choose to
+			   interpret empty values as the JSON null literal.
 
-		   In our implementation (go-mysql) for backward compatibility we prefer return empty slice.
-		*/
-		if length == 0 {
+			   In our implementation (go-mysql) for backward compatibility we prefer return empty slice.
+			*/
 			v = []byte{}
 		} else {
-			if isPartial {
-				var diff *JsonDiff
-				diff, err = e.decodeJSONPartialBinary(data[meta:n])
-				if err == nil {
-					v = diff
-				}
-			} else {
-				var d []byte
-				d, err = e.decodeJSONBinary(data[meta:n])
-				if err == nil {
-					v = utils.ByteSliceToString(d)
-				}
+			var d []byte
+			d, err = e.decodeJSONBinary(data[meta:n])
+			if err == nil {
+				v = utils.ByteSliceToString(d)
 			}
 		}
 	case mysql.MYSQL_TYPE_GEOMETRY:
@@ -2043,7 +2056,7 @@ func (e *RowsEvent) Dump(w io.Writer) {
 			switch dt := d.(type) {
 			case []byte:
 				fmt.Fprintf(w, "%d:%q\n", j, dt)
-			case *JsonDiff:
+			case JsonDiffs:
 				fmt.Fprintf(w, "%d:%s\n", j, dt)
 			default:
 				fmt.Fprintf(w, "%d:%#v\n", j, d)
