@@ -237,6 +237,10 @@ type BinlogSyncer struct {
 
 	lastConnectionID uint32
 
+	// replicaUUID is sent as @replica_uuid on every connection of this
+	// syncer, so it stays the same across reconnects.
+	replicaUUID string
+
 	retryCount int
 }
 
@@ -381,11 +385,6 @@ func (b *BinlogSyncer) registerSlave() error {
 		}
 	}
 
-	// kill last connection id
-	if b.lastConnectionID > 0 {
-		b.killConnection(b.c, b.lastConnectionID)
-	}
-
 	// save last last connection id for kill
 	b.lastConnectionID = b.c.GetConnectionID()
 
@@ -430,11 +429,19 @@ func (b *BinlogSyncer) registerSlave() error {
 		}
 	}
 
-	serverUUID, err := uuid.NewUUID()
-	if err != nil {
-		b.cfg.Logger.Error("failed to get new uuid", slog.Any("error", err))
-		return errors.Trace(err)
+	// The previous dump connection, if any, is not killed here: the server
+	// ends it when the new dump starts. MySQL 5.6 and later end an older dump
+	// with the same replica UUID, which is why it stays the same for the life
+	// of the syncer; MySQL 5.5 and MariaDB end one with the same server_id.
+	if b.replicaUUID == "" {
+		u, err := uuid.NewUUID()
+		if err != nil {
+			b.cfg.Logger.Error("failed to get new uuid", slog.Any("error", err))
+			return errors.Trace(err)
+		}
+		b.replicaUUID = u.String()
 	}
+	serverUUID := b.replicaUUID
 	if _, err = b.c.Execute(fmt.Sprintf("SET @slave_uuid = '%s', @replica_uuid = '%s'", serverUUID, serverUUID)); err != nil {
 		b.cfg.Logger.Error(fmt.Sprintf("failed to set @slave_uuid = '%s', @replica_uuid = '%s'", serverUUID, serverUUID), slog.Any("error", err))
 		return errors.Trace(err)
