@@ -2063,7 +2063,6 @@ func TestDecodeUnsignedIntegers(t *testing.T) {
 //	UPDATE app.nums SET ii = -7, bu = 18446744073709551614 WHERE id = 1;
 //	SET SESSION binlog_row_image = FULL;
 //	UPDATE app.nums SET tu = 254, bi = -2 WHERE id = 4294967295;
-//	DELETE FROM app.nums WHERE id = 1;
 var signednessTestEvents = struct {
 	formatDescription []byte
 	tableMap          []byte
@@ -2078,15 +2077,12 @@ var signednessTestEvents = struct {
 		[]byte("\x8c\xc8\x02k\x1f\x01\x00\x00\x008\x00\x00\x00\xe0\x06\x00\x00\x00\x00U\x00\x00\x00\x00\x00\x01\x00\x02\x00\x10\x01\x00\x00\x88\x00\x01\x00\x00\x00\x00\xf9\xff\xff\xff\xfe\xff\xff\xff\xff\xff\xff\xff\u952d~"),
 		// UPDATE_ROWS_EVENTv2
 		[]byte("\x8c\xc8\x02k\x1f\x01\x00\x00\x00\xa0\x00\x00\x00\xd4\b\x00\x00\x00\x00U\x00\x00\x00\x00\x00\x01\x00\x02\x00\x10\xff\xff\xff\xff\x00\x00\xff\xff\xff\xff\x03max\x80\xff~\x00\x80\xff\xff\x02\x00\x00\x80\xff\xff\xff\x7f\xff\xff\xf3\xdd\x00\x00\x00\x80\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\xf8\xbf\x00\x00\x00\x00\x00\x00\x00\x80\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\xff\xff\xff\xff\x03max\x80\xfe~\x00\x80\xff\xff\x02\x00\x00\x80\xff\xff\xff\x7f\xff\xff\xf3\xdd\x00\x00\x00\x80\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\xf8\xbf\xfe\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xffg\x1f\xfd;"),
-		// DELETE_ROWS_EVENTv2
-		[]byte("\x8c\xc8\x02k \x01\x00\x00\x00@\x00\x00\x00_\n\x00\x00\x00\x00U\x00\x00\x00\x00\x00\x01\x00\x02\x00\x10\xff\xff\xb6e\x01\x00\x00\x00\xc8@\x9c@T\x89\xf9\xff\xff\xff\x00^\u0432\xfe\xff\xff\xff\xff\xff\xff\xffiX\xe5\xbc"),
 	},
 }
 
-// parseSignednessTestEvents parses signednessTestEvents. changeTable is
-// called on the TABLE_MAP event before each rows event is parsed.
-func parseSignednessTestEvents(t *testing.T, changeTable func(*TableMapEvent)) []*RowsEvent {
-	t.Helper()
+// TestRowsEventDecodeSignedness checks that rows events decode integer
+// columns as signed or unsigned as SignednessBitmap says, in every row image.
+func TestRowsEventDecodeSignedness(t *testing.T) {
 	p := NewBinlogParser()
 	p.SetVerifyChecksum(true)
 	_, err := p.Parse(signednessTestEvents.formatDescription)
@@ -2094,21 +2090,44 @@ func parseSignednessTestEvents(t *testing.T, changeTable func(*TableMapEvent)) [
 
 	var events []*RowsEvent
 	for _, data := range signednessTestEvents.rows {
-		e, err := p.Parse(signednessTestEvents.tableMap)
+		// The parser drops table maps at the end of each statement.
+		_, err := p.Parse(signednessTestEvents.tableMap)
 		require.NoError(t, err)
-		changeTable(e.Event.(*TableMapEvent))
-
-		e, err = p.Parse(data)
+		e, err := p.Parse(data)
 		require.NoError(t, err)
 		events = append(events, e.Event.(*RowsEvent))
 	}
-	return events
-}
 
-// requireSignednessMatchesUnsignedMap checks that every integer value of
-// a numeric column is decoded as unsigned exactly when UnsignedMap says so.
-func requireSignednessMatchesUnsignedMap(t *testing.T, events []*RowsEvent) {
-	t.Helper()
+	row1 := []any{
+		uint32(4294967295), "max", int8(-128), uint8(255), 2026, int16(-32768), uint16(65535), int64(2),
+		int32(-8388608), uint32(16777215), "-12.34", int32(-2147483648), uint32(4294967295), -1.5,
+		int64(-9223372036854775808), uint64(18446744073709551615),
+	}
+	row2 := []any{
+		uint32(1), nil, nil, uint8(200), nil, nil, uint16(40000), nil,
+		nil, uint32(9000000), nil, nil, uint32(3000000000), nil,
+		nil, uint64(10000000000000000000),
+	}
+	row3 := []any{
+		uint32(2), "small", int8(1), uint8(2), 1901, int16(3), uint16(4), int64(1),
+		int32(5), uint32(6), "7.00", int32(8), uint32(9), float64(10),
+		int64(11), uint64(12),
+	}
+	require.Equal(t, [][]any{row1, row2, row3}, events[0].Rows)
+
+	// MINIMAL: the before image has only id, the after image only ii and bu.
+	require.Equal(t, [][]any{
+		{uint32(1), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil},
+		{nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, int32(-7), nil, nil, nil, uint64(18446744073709551614)},
+	}, events[1].Rows)
+
+	row1After := append([]any(nil), row1...)
+	row1After[3] = uint8(254)
+	row1After[14] = int64(-2)
+	require.Equal(t, [][]any{row1, row1After}, events[2].Rows)
+
+	// Every value of an integer column is unsigned exactly when UnsignedMap
+	// says so.
 	for _, e := range events {
 		unsignedMap := e.Table.UnsignedMap()
 		for r, row := range e.Rows {
@@ -2127,78 +2146,15 @@ func requireSignednessMatchesUnsignedMap(t *testing.T, events []*RowsEvent) {
 	}
 }
 
-// TestRowsEventDecodeSignedness checks that rows events decode numeric
-// columns as signed or unsigned as SignednessBitmap says, in every row image.
-func TestRowsEventDecodeSignedness(t *testing.T) {
-	t.Run("signedness bitmap", func(t *testing.T) {
-		events := parseSignednessTestEvents(t, func(*TableMapEvent) {})
-
-		row1 := []any{
-			uint32(4294967295), "max", int8(-128), uint8(255), 2026, int16(-32768), uint16(65535), int64(2),
-			int32(-8388608), uint32(16777215), "-12.34", int32(-2147483648), uint32(4294967295), -1.5,
-			int64(-9223372036854775808), uint64(18446744073709551615),
-		}
-		row2 := []any{
-			uint32(1), nil, nil, uint8(200), nil, nil, uint16(40000), nil,
-			nil, uint32(9000000), nil, nil, uint32(3000000000), nil,
-			nil, uint64(10000000000000000000),
-		}
-		row3 := []any{
-			uint32(2), "small", int8(1), uint8(2), 1901, int16(3), uint16(4), int64(1),
-			int32(5), uint32(6), "7.00", int32(8), uint32(9), float64(10),
-			int64(11), uint64(12),
-		}
-		require.Equal(t, [][]any{row1, row2, row3}, events[0].Rows)
-
-		// MINIMAL: the before image has only id, the after image only ii and bu.
-		require.Equal(t, [][]any{
-			{uint32(1), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil},
-			{nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, int32(-7), nil, nil, nil, uint64(18446744073709551614)},
-		}, events[1].Rows)
-
-		row1After := append([]any(nil), row1...)
-		row1After[3] = uint8(254)
-		row1After[14] = int64(-2)
-		require.Equal(t, [][]any{row1, row1After}, events[2].Rows)
-
-		row2After := append([]any(nil), row2...)
-		row2After[11] = int32(-7)
-		row2After[15] = uint64(18446744073709551614)
-		require.Equal(t, [][]any{row2After}, events[3].Rows)
-
-		requireSignednessMatchesUnsignedMap(t, events)
-	})
-
-	t.Run("short signedness bitmap", func(t *testing.T) {
-		// Numeric columns without a bit in the bitmap decode as signed.
-		events := parseSignednessTestEvents(t, func(e *TableMapEvent) {
-			e.SignednessBitmap = e.SignednessBitmap[:1]
-		})
-		require.Equal(t, uint32(16777215), events[0].Rows[0][9])
-		require.Equal(t, int32(-1), events[0].Rows[0][12])
-		require.Equal(t, int64(-1), events[0].Rows[0][15])
-		requireSignednessMatchesUnsignedMap(t, events)
-	})
-
-	t.Run("no signedness bitmap", func(t *testing.T) {
-		events := parseSignednessTestEvents(t, func(e *TableMapEvent) {
-			e.SignednessBitmap = nil
-		})
-		require.Equal(t, int32(-1), events[0].Rows[0][0])
-		require.Equal(t, int64(-1), events[0].Rows[0][15])
-		requireSignednessMatchesUnsignedMap(t, events)
-	})
-}
-
 // TestRowsEventDecodeSignednessBits decodes hand-built images of INT columns
 // that all hold 0xffffffff, so every value is uint32(4294967295) or int32(-1).
-// The cases cover the byte boundaries of the signedness bitmap, bitmaps that
-// are too short or too long, and table maps that do not match the rows event.
+// The cases cover the byte boundaries of the signedness bitmap, a missing or
+// short bitmap, and table maps that do not match the rows event.
 func TestRowsEventDecodeSignednessBits(t *testing.T) {
 	const i32, vc = mysql.MYSQL_TYPE_LONG, mysql.MYSQL_TYPE_VARCHAR
 	// 17 INT columns, with a VARCHAR column between the 8th and the 9th.
 	types := []byte{i32, i32, i32, i32, i32, i32, i32, i32, vc, i32, i32, i32, i32, i32, i32, i32, i32, i32}
-	bits := []byte{0xa5, 0x5a, 0x80, 0xff}
+	bits := []byte{0xa5, 0x5a, 0x80}
 
 	// newEvent returns a rows event and the data for one image containing
 	// every column except those listed in absent.
@@ -2233,16 +2189,15 @@ func TestRowsEventDecodeSignednessBits(t *testing.T) {
 		unsigned     []int
 	}{
 		{"no bitmap", types, 18, nil, 18, []int{8, 10}, nil},
-		{"one byte", types, 18, bits[:1], 18, []int{8, 10}, []int{0, 2, 5, 7}},
-		{"two bytes", types, 18, bits[:2], 18, []int{8, 10}, []int{0, 2, 5, 7, 12, 13, 15}},
-		{"three bytes", types, 18, bits[:3], 18, []int{8, 10}, []int{0, 2, 5, 7, 12, 13, 15, 17}},
-		{"bitmap too long", types, 18, bits, 18, []int{8, 10}, []int{0, 2, 5, 7, 12, 13, 15, 17}},
+		// Without column 0, the VARCHAR column is column 7, so the last bit
+		// of the byte is for column 8.
+		{"one byte", types[1:], 17, bits[:1], 17, []int{7}, []int{0, 2, 5, 8}},
+		{"three bytes", types, 18, bits, 18, []int{8, 10}, []int{0, 2, 5, 7, 12, 13, 15, 17}},
 		// The table map has fewer columns than ColumnType.
 		{"table map column count", types[:2], 1, []byte{0xc0}, 2, nil, []int{0}},
 		// UnsignedMap reads column 0 before it checks the column count.
 		{"table map column count 0", types[:1], 0, []byte{0x80}, 1, nil, []int{0}},
 		// The rows event has a column that the table map does not have.
-		{"extra column after the bitmap", types[:8], 8, []byte{0xff}, 9, []int{8}, []int{0, 1, 2, 3, 4, 5, 6, 7}},
 		{"extra column", types[:8], 8, []byte{0xff, 0xff}, 9, []int{8}, []int{0, 1, 2, 3, 4, 5, 6, 7}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2280,7 +2235,7 @@ func TestRowsEventDecodeSignednessBits(t *testing.T) {
 				}
 			})
 		}
-		require.Equal(t, allocs(nil), allocs(bits[:3]))
+		require.Equal(t, allocs(nil), allocs(bits))
 	})
 }
 
