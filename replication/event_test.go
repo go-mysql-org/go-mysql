@@ -282,58 +282,36 @@ func TestEventErrorOmitsData(t *testing.T) {
 	require.Contains(t, msg, "Err: decode failed")
 }
 
-// TestEventErrorAs does what an application does with a decode error from
-// BinlogParser or from BinlogStreamer.GetEvent: errors.As gives it the
-// *EventError, which still holds the event header and the whole event body,
-// while Error() prints the body only as its length.
-func TestEventErrorAs(t *testing.T) {
-	// FORMAT_DESCRIPTION_EVENT (CRC32 checksums) and TABLE_MAP_EVENT for table
-	// id 108 from TestRowsEventDecodeFunc. The TABLE_MAP_EVENT ends at 167.
-	fde := []byte{0x64, 0x61, 0x72, 0x63, 0xf, 0xb, 0x0, 0x0, 0x0, 0x77, 0x0, 0x0, 0x0, 0x7b, 0x0, 0x0, 0x0, 0x1, 0x0, 0x4, 0x0, 0x35, 0x2e, 0x37, 0x2e, 0x32, 0x32, 0x2d, 0x6c, 0x6f, 0x67, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x64, 0x61, 0x72, 0x63, 0x13, 0x38, 0xd, 0x0, 0x8, 0x0, 0x12, 0x0, 0x4, 0x4, 0x4, 0x4, 0x12, 0x0, 0x0, 0x5f, 0x0, 0x4, 0x1a, 0x8, 0x0, 0x0, 0x0, 0x8, 0x8, 0x8, 0x2, 0x0, 0x0, 0x0, 0xa, 0xa, 0xa, 0x2a, 0x2a, 0x0, 0x12, 0x34, 0x0, 0x1, 0xb8, 0x78, 0x9d, 0xfe}
-	tableMap := []byte{0x8d, 0x61, 0x72, 0x63, 0x13, 0xb, 0x0, 0x0, 0x0, 0x2c, 0x0, 0x0, 0x0, 0xa7, 0x0, 0x0, 0x0, 0x1, 0x0, 0x6c, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x0, 0x2, 0x64, 0x62, 0x0, 0x3, 0x74, 0x62, 0x6c, 0x0, 0x1, 0x3, 0x0, 0x0, 0x63, 0x17, 0xe6, 0xf0}
+// FORMAT_DESCRIPTION_EVENT (CRC32 checksums) and TABLE_MAP_EVENT for table id
+// 108 from TestRowsEventDecodeFunc. The TABLE_MAP_EVENT starts at 123 and ends
+// at 167.
+var (
+	eventErrorFDE      = []byte{0x64, 0x61, 0x72, 0x63, 0xf, 0xb, 0x0, 0x0, 0x0, 0x77, 0x0, 0x0, 0x0, 0x7b, 0x0, 0x0, 0x0, 0x1, 0x0, 0x4, 0x0, 0x35, 0x2e, 0x37, 0x2e, 0x32, 0x32, 0x2d, 0x6c, 0x6f, 0x67, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x64, 0x61, 0x72, 0x63, 0x13, 0x38, 0xd, 0x0, 0x8, 0x0, 0x12, 0x0, 0x4, 0x4, 0x4, 0x4, 0x12, 0x0, 0x0, 0x5f, 0x0, 0x4, 0x1a, 0x8, 0x0, 0x0, 0x0, 0x8, 0x8, 0x8, 0x2, 0x0, 0x0, 0x0, 0xa, 0xa, 0xa, 0x2a, 0x2a, 0x0, 0x12, 0x34, 0x0, 0x1, 0xb8, 0x78, 0x9d, 0xfe}
+	eventErrorTableMap = []byte{0x8d, 0x61, 0x72, 0x63, 0x13, 0xb, 0x0, 0x0, 0x0, 0x2c, 0x0, 0x0, 0x0, 0xa7, 0x0, 0x0, 0x0, 0x1, 0x0, 0x6c, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x0, 0x2, 0x64, 0x62, 0x0, 0x3, 0x74, 0x62, 0x6c, 0x0, 0x1, 0x3, 0x0, 0x0, 0x63, 0x17, 0xe6, 0xf0}
+)
 
-	// WRITE_ROWS_EVENTv2 for table id 109, which has no TABLE_MAP_EVENT, with a
-	// 4 KiB row value.
-	value := bytes.Repeat([]byte("row-value-canary"), 256)
-	body := []byte{
-		0x6d, 0x0, 0x0, 0x0, 0x0, 0x0, // table id
-		0x1, 0x0, // flags: STMT_END_F
-		0x2, 0x0, // extra data length
-		0x1, // column count
-		0x1, // columns present
-		0x0, // null bitmap
+// eventErrorPaths returns the ways an application reads events that report a
+// decode error as an *EventError. Each one reads the events until the first
+// error and returns it. Parse returns the *EventError itself, the others wrap
+// it with errors.Trace. optionalMetaDecodeFunc, if not nil, is set on the
+// parser, or on the BinlogSyncer for GetEvent.
+func eventErrorPaths(events [][]byte, optionalMetaDecodeFunc func([]byte) error) []struct {
+	name string
+	run  func() error
+} {
+	newParser := func() *BinlogParser {
+		parser := NewBinlogParser()
+		parser.SetTableMapOptionalMetaDecodeFunc(optionalMetaDecodeFunc)
+		return parser
 	}
-	body = binary.LittleEndian.AppendUint16(body, uint16(len(value)))
-	body = append(body, value...)
-
-	header := &EventHeader{
-		Timestamp: 0x6372618d,
-		EventType: WRITE_ROWS_EVENTv2,
-		ServerID:  11,
-		EventSize: uint32(EventHeaderSize + len(body) + BinlogChecksumLength),
-	}
-	header.LogPos = 167 + header.EventSize
-
-	rows := make([]byte, EventHeaderSize, header.EventSize)
-	binary.LittleEndian.PutUint32(rows[0:], header.Timestamp)
-	rows[4] = byte(header.EventType)
-	binary.LittleEndian.PutUint32(rows[5:], header.ServerID)
-	binary.LittleEndian.PutUint32(rows[9:], header.EventSize)
-	binary.LittleEndian.PutUint32(rows[13:], header.LogPos)
-	rows = append(rows, body...)
-	rows = binary.LittleEndian.AppendUint32(rows, crc32.ChecksumIEEE(rows))
-
-	events := [][]byte{fde, tableMap, rows}
 	ignoreEvent := func(*BinlogEvent) error { return nil }
 
-	// Parse returns the *EventError itself. The other paths wrap it with
-	// errors.Trace.
-	testCases := []struct {
+	return []struct {
 		name string
 		run  func() error
 	}{
 		{"Parse", func() error {
-			parser := NewBinlogParser()
+			parser := newParser()
 			for _, event := range events {
 				if _, err := parser.Parse(event); err != nil {
 					return err
@@ -342,7 +320,7 @@ func TestEventErrorAs(t *testing.T) {
 			return nil
 		}},
 		{"ParseSingleEvent", func() error {
-			parser := NewBinlogParser()
+			parser := newParser()
 			r := bytes.NewReader(bytes.Join(events, nil))
 			for range events {
 				if _, err := parser.ParseSingleEvent(r, ignoreEvent); err != nil {
@@ -352,12 +330,16 @@ func TestEventErrorAs(t *testing.T) {
 			return nil
 		}},
 		{"ParseReader", func() error {
-			return NewBinlogParser().ParseReader(bytes.NewReader(bytes.Join(events, nil)), ignoreEvent)
+			return newParser().ParseReader(bytes.NewReader(bytes.Join(events, nil)), ignoreEvent)
 		}},
 		{"GetEvent", func() error {
 			// A BinlogSyncer reads the events from a fake server.
 			conn, server := net.Pipe()
-			b := NewBinlogSyncer(BinlogSyncerConfig{ServerID: 1, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			b := NewBinlogSyncer(BinlogSyncerConfig{
+				ServerID:                       1,
+				Logger:                         slog.New(slog.NewTextHandler(io.Discard, nil)),
+				TableMapOptionalMetaDecodeFunc: optionalMetaDecodeFunc,
+			})
 			b.c = &client.Conn{Conn: packet.NewConn(conn)}
 			s := NewBinlogStreamer()
 			b.wg.Add(1)
@@ -392,10 +374,48 @@ func TestEventErrorAs(t *testing.T) {
 			}
 		}},
 	}
+}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.run()
+// TestEventErrorAs does what an application does with a decode error from
+// BinlogParser or from BinlogStreamer.GetEvent: errors.As gives it the
+// *EventError, which still holds the event header and the whole event body,
+// while Error() prints the body only as its length.
+func TestEventErrorAs(t *testing.T) {
+	// WRITE_ROWS_EVENTv2 for table id 109, which has no TABLE_MAP_EVENT, with a
+	// 4 KiB row value.
+	value := bytes.Repeat([]byte("row-value-canary"), 256)
+	body := []byte{
+		0x6d, 0x0, 0x0, 0x0, 0x0, 0x0, // table id
+		0x1, 0x0, // flags: STMT_END_F
+		0x2, 0x0, // extra data length
+		0x1, // column count
+		0x1, // columns present
+		0x0, // null bitmap
+	}
+	body = binary.LittleEndian.AppendUint16(body, uint16(len(value)))
+	body = append(body, value...)
+
+	header := &EventHeader{
+		Timestamp: 0x6372618d,
+		EventType: WRITE_ROWS_EVENTv2,
+		ServerID:  11,
+		EventSize: uint32(EventHeaderSize + len(body) + BinlogChecksumLength),
+	}
+	header.LogPos = 167 + header.EventSize
+
+	rows := make([]byte, EventHeaderSize, header.EventSize)
+	binary.LittleEndian.PutUint32(rows[0:], header.Timestamp)
+	rows[4] = byte(header.EventType)
+	binary.LittleEndian.PutUint32(rows[5:], header.ServerID)
+	binary.LittleEndian.PutUint32(rows[9:], header.EventSize)
+	binary.LittleEndian.PutUint32(rows[13:], header.LogPos)
+	rows = append(rows, body...)
+	rows = binary.LittleEndian.AppendUint32(rows, crc32.ChecksumIEEE(rows))
+
+	events := [][]byte{eventErrorFDE, eventErrorTableMap, rows}
+	for _, path := range eventErrorPaths(events, nil) {
+		t.Run(path.name, func(t *testing.T) {
+			err := path.run()
 
 			var eventErr *EventError
 			require.ErrorAs(t, err, &eventErr)
@@ -408,5 +428,74 @@ func TestEventErrorAs(t *testing.T) {
 			require.NotContains(t, msg, "row-value-canary")
 			require.Contains(t, msg, fmt.Sprintf("Data length %d", len(body)))
 		})
+	}
+}
+
+// optionalMetaError is the error of a TableMapOptionalMetaDecodeFunc in
+// TestEventErrorUnwrap.
+type optionalMetaError struct {
+	reason string
+}
+
+func (e *optionalMetaError) Error() string {
+	return "optional metadata rejected: " + e.reason
+}
+
+// TestEventErrorUnwrap checks that errors.Is and errors.As reach the decode
+// error inside the *EventError on every path that returns one, and that an
+// EventError built without a decode error unwraps to nil and prints the same.
+func TestEventErrorUnwrap(t *testing.T) {
+	// eventErrorTableMap cut after the table id and flags, with its event size,
+	// end position and checksum updated.
+	size := uint32(EventHeaderSize + 8 + BinlogChecksumLength)
+	truncated := append([]byte(nil), eventErrorTableMap[:EventHeaderSize+8]...)
+	binary.LittleEndian.PutUint32(truncated[9:], size)
+	binary.LittleEndian.PutUint32(truncated[13:], 123+size)
+	truncated = binary.LittleEndian.AppendUint32(truncated, crc32.ChecksumIEEE(truncated))
+
+	// A decode hook that fails with an error of its own type.
+	hookErr := &optionalMetaError{reason: "test"}
+
+	testCases := []struct {
+		name                   string
+		events                 [][]byte
+		optionalMetaDecodeFunc func([]byte) error
+		check                  func(t *testing.T, err error)
+	}{
+		{
+			name:   "truncated TABLE_MAP_EVENT",
+			events: [][]byte{eventErrorFDE, truncated},
+			check: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			},
+		},
+		{
+			name:                   "TableMapOptionalMetaDecodeFunc error",
+			events:                 [][]byte{eventErrorFDE, eventErrorTableMap},
+			optionalMetaDecodeFunc: func([]byte) error { return hookErr },
+			check: func(t *testing.T, err error) {
+				var metaErr *optionalMetaError
+				require.ErrorAs(t, err, &metaErr)
+				require.Same(t, hookErr, metaErr)
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		for _, path := range eventErrorPaths(tc.events, tc.optionalMetaDecodeFunc) {
+			t.Run(tc.name+"/"+path.name, func(t *testing.T) {
+				err := path.run()
+
+				tc.check(t, err)
+
+				var eventErr *EventError
+				require.ErrorAs(t, err, &eventErr)
+				require.EqualError(t, eventErr.Unwrap(), eventErr.Err)
+
+				withoutCause := &EventError{Header: eventErr.Header, Err: eventErr.Err, Data: eventErr.Data}
+				require.NoError(t, withoutCause.Unwrap())
+				require.Equal(t, eventErr.Error(), withoutCause.Error())
+			})
+		}
 	}
 }
