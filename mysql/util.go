@@ -433,7 +433,28 @@ func PutLengthEncodedInt(n uint64) []byte {
 // LengthEncodedString returns the string read as a bytes slice, whether the value is NULL,
 // the number of bytes read and an error, in case the string is longer than
 // the input slice
+// lengthEncodedIntTruncated reports whether b starts a length-encoded
+// integer whose 2, 3 or 8 following bytes are not all there.
+func lengthEncodedIntTruncated(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	switch b[0] {
+	case 0xfc:
+		return len(b) < 3
+	case 0xfd:
+		return len(b) < 4
+	case 0xfe:
+		return len(b) < 9
+	}
+	return false
+}
+
 func LengthEncodedString(b []byte) ([]byte, bool, int, error) {
+	if lengthEncodedIntTruncated(b) {
+		return nil, false, len(b), io.EOF
+	}
+
 	// Get length
 	num, isNull, n := LengthEncodedInt(b)
 	if num < 1 {
@@ -450,6 +471,10 @@ func LengthEncodedString(b []byte) ([]byte, bool, int, error) {
 }
 
 func SkipLengthEncodedString(b []byte) (int, error) {
+	if lengthEncodedIntTruncated(b) {
+		return len(b), io.EOF
+	}
+
 	// Get length
 	num, _, n := LengthEncodedInt(b)
 	if num < 1 {
