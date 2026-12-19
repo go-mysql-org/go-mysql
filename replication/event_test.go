@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -271,8 +272,8 @@ func TestEventErrorOmitsData(t *testing.T) {
 	data := bytes.Repeat([]byte("row-value-canary"), 64*1024)
 	err := &EventError{
 		Header: &EventHeader{EventType: WRITE_ROWS_EVENTv2, LogPos: 1234},
-		Err:    "decode failed",
 		Data:   data,
+		err:    errors.New("decode failed"),
 	}
 
 	msg := err.Error()
@@ -420,13 +421,13 @@ func TestEventErrorAs(t *testing.T) {
 			var eventErr *EventError
 			require.ErrorAs(t, err, &eventErr)
 			require.Equal(t, header, eventErr.Header)
-			require.Equal(t, "invalid table id 109, no corresponding table map event", eventErr.Err)
+			require.EqualError(t, eventErr.Unwrap(), "invalid table id 109, no corresponding table map event")
 			require.Equal(t, body, eventErr.Data)
 			require.Less(t, len(eventErr.Error()), 256)
 
 			msg := err.Error()
 			require.NotContains(t, msg, "row-value-canary")
-			require.Contains(t, msg, fmt.Sprintf("Data length %d", len(body)))
+			require.Contains(t, msg, fmt.Sprintf("Data length %d, Err: invalid table id 109, no corresponding table map event", len(body)))
 		})
 	}
 }
@@ -441,9 +442,14 @@ func (e *optionalMetaError) Error() string {
 	return "optional metadata rejected: " + e.reason
 }
 
+// Format makes fmt verbs print a different text than Error().
+func (e *optionalMetaError) Format(s fmt.State, _ rune) {
+	_, _ = io.WriteString(s, "formatted")
+}
+
 // TestEventErrorUnwrap checks that errors.Is and errors.As reach the decode
-// error inside the *EventError on every path that returns one, and that an
-// EventError built without a decode error unwraps to nil and prints the same.
+// error inside the *EventError on all four paths, and that an EventError built
+// without a decode error unwraps to nil and can still be printed.
 func TestEventErrorUnwrap(t *testing.T) {
 	// eventErrorTableMap cut after the table id and flags, with its event size,
 	// end position and checksum updated.
@@ -490,12 +496,12 @@ func TestEventErrorUnwrap(t *testing.T) {
 
 				var eventErr *EventError
 				require.ErrorAs(t, err, &eventErr)
-				require.EqualError(t, eventErr.Unwrap(), eventErr.Err)
-
-				withoutCause := &EventError{Header: eventErr.Header, Err: eventErr.Err, Data: eventErr.Data}
-				require.NoError(t, withoutCause.Unwrap())
-				require.Equal(t, eventErr.Error(), withoutCause.Error())
+				require.Contains(t, eventErr.Error(), "Err: "+eventErr.Unwrap().Error())
 			})
 		}
 	}
+
+	withoutErr := &EventError{Header: &EventHeader{EventType: XID_EVENT}, Data: []byte{1}}
+	require.NoError(t, withoutErr.Unwrap())
+	require.Equal(t, fmt.Sprintf("Header %#v, Data length 1, Err: ", withoutErr.Header), withoutErr.Error())
 }
