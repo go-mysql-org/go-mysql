@@ -1,9 +1,11 @@
 package client
 
 import (
+	"net"
 	"testing"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/packet"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,4 +110,72 @@ func TestHandleOKPacket(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "hello", r2.StatusMessage)
 	require.Nil(t, r2.SessionTracking)
+}
+
+var (
+	binaryRowFields  = []*mysql.Field{{Type: mysql.MYSQL_TYPE_LONGLONG}}
+	validBinaryRow   = []byte{mysql.OK_HEADER, 0, 42, 0, 0, 0, 0, 0, 0, 0}
+	shortBinaryRow   = []byte{mysql.OK_HEADER, 0, 42, 0}
+	eofPacketPayload = []byte{mysql.EOF_HEADER, 0, 0, 0x02, 0x00}
+)
+
+// serveBinaryRows writes each payload as a packet from the server end of a
+// pipe and returns a client connection that reads them.
+func serveBinaryRows(t *testing.T, payloads ...[]byte) *Conn {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() {
+		serverConn.Close()
+		clientConn.Close()
+	})
+
+	serverPC := packet.NewConn(serverConn)
+	go func() {
+		for _, payload := range payloads {
+			if writeServerPacket(serverPC, payload) != nil {
+				return
+			}
+		}
+	}()
+	return newLocalInfileTestConn(clientConn)
+}
+
+func TestReadResultRowsBinary(t *testing.T) {
+	c := serveBinaryRows(t, validBinaryRow, eofPacketPayload)
+	result := mysql.NewResultReserveResultset(1)
+	result.Fields = binaryRowFields
+	require.NoError(t, c.readResultRows(result, true))
+	require.Equal(t, int64(42), result.Values[0][0].AsInt64())
+}
+
+func TestReadResultRowsTruncatedBinaryRow(t *testing.T) {
+	// The valid row after the short one shares its buffer, so a read past the
+	// short row's length would not panic but parse the wrong bytes.
+	c := serveBinaryRows(t, shortBinaryRow, validBinaryRow, eofPacketPayload)
+	result := mysql.NewResultReserveResultset(1)
+	result.Fields = binaryRowFields
+	require.ErrorIs(t, c.readResultRows(result, true), mysql.ErrMalformPacket)
+}
+
+func TestReadResultRowsStreamingBinary(t *testing.T) {
+	c := serveBinaryRows(t, validBinaryRow, eofPacketPayload)
+	result := mysql.NewResultReserveResultset(1)
+	result.Fields = binaryRowFields
+	var got []int64
+	err := c.readResultRowsStreaming(result, true, func(row []mysql.FieldValue) error {
+		got = append(got, row[0].AsInt64())
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int64{42}, got)
+}
+
+func TestReadResultRowsStreamingTruncatedBinaryRow(t *testing.T) {
+	c := serveBinaryRows(t, shortBinaryRow)
+	result := mysql.NewResultReserveResultset(1)
+	result.Fields = binaryRowFields
+	err := c.readResultRowsStreaming(result, true, func([]mysql.FieldValue) error {
+		return nil
+	})
+	require.ErrorIs(t, err, mysql.ErrMalformPacket)
 }

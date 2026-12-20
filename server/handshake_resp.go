@@ -281,7 +281,7 @@ func (c *Conn) readAttributes(data []byte, pos int) (newPos int, err error) {
 	for {
 		str, isNull, strLen, err := mysql.LengthEncodedString(data[pos:])
 		if err != nil {
-			return -1, err
+			return -1, mysql.NewDefaultError(mysql.ER_HANDSHAKE_ERROR)
 		}
 
 		// end of data
