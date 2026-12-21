@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1239,6 +1240,188 @@ func TestRowsDataExtraData(t *testing.T) {
 		require.Equal(t, tc.expectNdbFormat, rowsEvent.NdbFormat)
 		require.Equal(t, tc.expectNdbData, rowsEvent.NdbData)
 	}
+}
+
+// TestRowsEventDecodeHeaderTruncated cuts rows events inside their header.
+// Every cut must give an error that wraps io.ErrUnexpectedEOF, not a panic.
+func TestRowsEventDecodeHeaderTruncated(t *testing.T) {
+	testcases := []struct {
+		name      string
+		data      []byte
+		version   int
+		eventType EventType
+		headerLen int
+	}{
+		{
+			// From TestRowsDataExtraData: NDB extra row info, 2 columns.
+			name:      "v2 with NDB info",
+			data:      []byte("s\x00\x00\x00\x00\x00\x01\x00\x0f\x00\x00\f\x00\x01\x00\x00\x04\x80\x00\x04\x00\x00\x00\x02\xff\x00\x01\x00\x00\x00"),
+			version:   2,
+			eventType: WRITE_ROWS_EVENTv2,
+			headerLen: 25,
+		},
+		{
+			// From TestRowsDataExtraData: partition ids, two column bitmaps.
+			name:      "v2 update with partition ids",
+			data:      []byte("p\x03\x00\x00\x00\x00\x01\x00\a\x00\x01\x01\x00\x03\x00\x01\xff\xff\x00\x03\x00\x00\x00\x00\x01\x00\x00\x00"),
+			version:   2,
+			eventType: UPDATE_ROWS_EVENTv2,
+			headerLen: 18,
+		},
+		{
+			name:      "v1 update",
+			data:      []byte("@\x01\x00\x00\x00\x00\x01\x00\x02\xff\xfc\x01\x00\x00\x00"),
+			version:   1,
+			eventType: UPDATE_ROWS_EVENTv1,
+			headerLen: 11,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			newEvent := func() *RowsEvent {
+				return &RowsEvent{
+					Version:     tc.version,
+					tableIDSize: 6,
+					eventType:   tc.eventType,
+					needBitmap2: tc.eventType == UPDATE_ROWS_EVENTv1 || tc.eventType == UPDATE_ROWS_EVENTv2,
+				}
+			}
+			// With no table map, a complete header still fails, but only at
+			// the table lookup.
+			headerLen, err := newEvent().DecodeHeader(tc.data)
+			require.ErrorIs(t, err, errMissingTableMapEvent)
+			require.Zero(t, headerLen)
+
+			table := &TableMapEvent{tableIDSize: 6, ColumnCount: 2, ColumnType: []byte{3, 3}, ColumnMeta: []uint16{0, 0}}
+			e := newEvent()
+			e.tables = map[uint64]*TableMapEvent{mysql.FixedLengthInt(tc.data[:6]): table}
+			headerLen, err = e.DecodeHeader(tc.data)
+			require.NoError(t, err)
+			require.Equal(t, tc.headerLen, headerLen)
+
+			// The header alone, as in an event with no rows, still decodes.
+			headerLen, err = e.DecodeHeader(tc.data[:tc.headerLen])
+			require.NoError(t, err)
+			require.Equal(t, tc.headerLen, headerLen)
+
+			for n := range headerLen {
+				_, err := newEvent().DecodeHeader(tc.data[:n])
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF, "cut at %d of %d", n, headerLen)
+			}
+		})
+	}
+}
+
+// TestRowsEventDecodeHeaderInvalid checks rows event headers whose lengths do
+// not fit the event. None of them may panic.
+func TestRowsEventDecodeHeaderInvalid(t *testing.T) {
+	// v2 returns a version 2 header for table id 1 with the given extra data
+	// (type code and info) and the bytes after it.
+	v2 := func(extra []byte, rest ...byte) []byte {
+		data := []byte{1, 0, 0, 0, 0, 0, 1, 0}
+		data = binary.LittleEndian.AppendUint16(data, uint16(len(extra)+2))
+		data = append(data, extra...)
+		return append(data, rest...)
+	}
+	maxColumnCount := []byte{0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+
+	testcases := []struct {
+		name      string
+		data      []byte
+		eventType EventType
+		err       string // the error message has it; "" for a truncated header
+	}{
+		{name: "extra data length 0", data: []byte{1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0xff}, err: "invalid extra data length 0"},
+		{name: "extra data length 1", data: []byte{1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0xff}, err: "invalid extra data length 1"},
+		{name: "extra data past the event", data: []byte{1, 0, 0, 0, 0, 0, 1, 0, 0xff, 0xff, 1, 0xff}},
+		{name: "NDB info length 0", data: v2([]byte{0, 0}, 1, 0xff), err: "invalid NDB extra row info length 0"},
+		{name: "NDB info length 1", data: v2([]byte{0, 1}, 1, 0xff), err: "invalid NDB extra row info length 1"},
+		{name: "NDB info without its length", data: v2([]byte{0}, 1, 0xff)},
+		{name: "NDB info without its format", data: v2([]byte{0, 2}, 1, 0xff)},
+		{name: "NDB info one byte short", data: v2([]byte{0, 3, 0}, 1, 0xff)},
+		{name: "NDB info past the extra data", data: v2([]byte{0, 5, 0, 0xaa}, 1, 0xff, 0, 0)},
+		{name: "partition id cut", data: v2([]byte{1, 3}, 1, 0xff)},
+		{name: "partition ids cut", data: v2([]byte{1, 1, 0, 3}, 1, 0xff, 0xff), eventType: UPDATE_ROWS_EVENTv2},
+		{name: "column count cut", data: v2(nil, 0xfc, 1)},
+		{name: "column count above the event size", data: v2(nil, maxColumnCount...)},
+		{name: "column bitmap cut", data: v2(nil, 9, 0xff)},
+		{name: "after image column bitmap cut", data: v2(nil, 9, 0xff, 1, 0xff), eventType: UPDATE_ROWS_EVENTv2},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.eventType == 0 {
+				tc.eventType = WRITE_ROWS_EVENTv2
+			}
+			e := &RowsEvent{
+				Version:     2,
+				tableIDSize: 6,
+				eventType:   tc.eventType,
+				needBitmap2: tc.eventType == UPDATE_ROWS_EVENTv2,
+				tables:      map[uint64]*TableMapEvent{1: {tableIDSize: 6}},
+			}
+			_, err := e.DecodeHeader(tc.data)
+			if tc.err == "" {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			} else {
+				require.ErrorContains(t, err, tc.err)
+			}
+		})
+	}
+}
+
+// FuzzRowsEventDecode decodes rows events of every type against table maps
+// from real servers. DecodeHeader must not panic, and the header must end
+// inside the event.
+func FuzzRowsEventDecode(f *testing.F) {
+	eventTypes := []EventType{
+		WRITE_ROWS_EVENTv0, UPDATE_ROWS_EVENTv0, DELETE_ROWS_EVENTv0,
+		WRITE_ROWS_EVENTv1, UPDATE_ROWS_EVENTv1, DELETE_ROWS_EVENTv1,
+		WRITE_ROWS_EVENTv2, UPDATE_ROWS_EVENTv2, DELETE_ROWS_EVENTv2,
+		PARTIAL_UPDATE_ROWS_EVENT,
+		MARIADB_WRITE_ROWS_COMPRESSED_EVENT_V1, MARIADB_UPDATE_ROWS_COMPRESSED_EVENT_V1, MARIADB_DELETE_ROWS_COMPRESSED_EVENT_V1,
+	}
+	tableData := [][]byte{
+		// From TestRowsDataExtraData: the tables of the NDB and the partition
+		// seeds below.
+		[]byte("s\x00\x00\x00\x00\x00\x01\x00\abdteste\x00\x01t\x00\x02\x03\x03\x00\x02\x01\x01\x00"),
+		[]byte("p\x03\x00\x00\x00\x00\x01\x00\x04test\x00\x04test\x00\x01\x03\x00\x01\x01\x01\x00"),
+	}
+	for _, tc := range tableMapEventsFromServers {
+		tableData = append(tableData, tc.data)
+	}
+	var tables []*TableMapEvent
+	for _, data := range tableData {
+		table := &TableMapEvent{tableIDSize: 6}
+		require.NoError(f, table.Decode(data))
+		tables = append(tables, table)
+	}
+	// Post-header lengths of 10 bytes: 6-byte table ids.
+	format := &FormatDescriptionEvent{EventTypeHeaderLengths: bytes.Repeat([]byte{10}, 255)}
+
+	f.Add(uint8(6), uint8(0), []byte("s\x00\x00\x00\x00\x00\x01\x00\x0f\x00\x00\f\x00\x01\x00\x00\x04\x80\x00\x04\x00\x00\x00\x02\xff\x00\x01\x00\x00\x00\x01\x00\x00\x00"))
+	f.Add(uint8(7), uint8(1), []byte("p\x03\x00\x00\x00\x00\x01\x00\a\x00\x01\x01\x00\x03\x00\x01\xff\xff\x00\x03\x00\x00\x00\x00\x01\x00\x00\x00"))
+	f.Add(uint8(4), uint8(0), []byte("@\x01\x00\x00\x00\x00\x01\x00\x02\xff\xfc\x01\x00\x00\x00\x00B\x14U\x16\x8ew"))
+	f.Fuzz(func(t *testing.T, eventType, table uint8, data []byte) {
+		p := &BinlogParser{format: format, tables: map[uint64]*TableMapEvent{}}
+		e := p.newRowsEvent(&EventHeader{EventType: eventTypes[int(eventType)%len(eventTypes)]})
+		// Give the event a table map for its table id, so that most inputs
+		// reach DecodeData.
+		if len(data) >= 6 {
+			e.tables[mysql.FixedLengthInt(data[:6])] = tables[int(table)%len(tables)]
+		}
+		pos, err := e.DecodeHeader(data)
+		if err != nil {
+			return
+		}
+		if pos > len(data) {
+			t.Fatalf("header length %d is above the event length %d", pos, len(data))
+		}
+		// DecodeData recovers its own panics; this call is for hangs and
+		// runaway allocation.
+		_ = e.DecodeData(pos, data)
+	})
 }
 
 func TestRowsEventType(t *testing.T) {
