@@ -50,16 +50,26 @@ type Event interface {
 type EventError struct {
 	Header *EventHeader
 
-	// Error message
-	Err string
-
 	// Event data. Error() reports only its length, because the data can be
 	// large and can hold row values.
 	Data []byte
+
+	// err is the error the event failed to decode with.
+	err error
 }
 
 func (e *EventError) Error() string {
-	return fmt.Sprintf("Header %#v, Data length %d, Err: %v", e.Header, len(e.Data), e.Err)
+	var msg string
+	if e.err != nil {
+		msg = e.err.Error()
+	}
+	return fmt.Sprintf("Header %#v, Data length %d, Err: %s", e.Header, len(e.Data), msg)
+}
+
+// Unwrap returns the error the event failed to decode with, so errors.Is and
+// errors.As can match it, or nil if the EventError was built without one.
+func (e *EventError) Unwrap() error {
+	return e.err
 }
 
 type EventHeader struct {
