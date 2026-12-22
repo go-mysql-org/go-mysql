@@ -191,6 +191,10 @@ func (ci Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 				customTLSMutex.Lock()
 				tlsCfg := customTLSConfigMap[ci.Addr]
 				customTLSMutex.Unlock()
+				if tlsCfg == nil {
+					// Without a config the client would connect in plaintext.
+					return nil, errors.Errorf("%s=custom requires a TLS config for address %q: set it with SetCustomTLSConfig", key, ci.Addr)
+				}
 				configuredOptions = append(configuredOptions, func(tlsCfg *tls.Config) client.Option {
 					return func(c *client.Conn) error {
 						c.SetTLSConfig(tlsCfg)
@@ -602,19 +606,27 @@ func init() {
 	sql.Register(driverName, driver{})
 }
 
-// SetCustomTLSConfig sets a custom TLSConfig for the address (host:port) of the supplied DSN.
+// SetCustomTLSConfig sets a custom TLSConfig for the address (host:port) of the supplied DSN,
+// for connections to that address with ssl=custom. Without it they are refused.
 // It requires a full import of the driver (not by side-effects only).
 // Example of supplying a custom CA, no client cert, no key, validating the
 // certificate, and supplying a serverName for the validation:
 //
 // driver.SetCustomTLSConfig(CaPem, make([]byte, 0), make([]byte, 0), false, "my.domain.name")
 func SetCustomTLSConfig(dsn string, caPem []byte, certPem []byte, keyPem []byte, insecureSkipVerify bool, serverName string) error {
-	// Extract addr from dsn
-	parsed, err := url.Parse(dsn)
-	if err != nil {
-		return errors.Errorf("Unable to parse DSN. Need to extract address to use as key for storing custom TLS config")
+	// Extract addr from dsn, as Connect does: the address is the key.
+	var addr string
+	if parsed, err := url.Parse(dsn); err == nil {
+		addr = parsed.Host
 	}
-	addr := parsed.Host
+	if addr == "" {
+		// A DSN without a scheme, or with tcp(host:port).
+		ci, err := ParseDSN(dsn)
+		if err != nil || ci.Addr == "" {
+			return errors.Errorf("Unable to parse DSN. Need to extract address to use as key for storing custom TLS config")
+		}
+		addr = ci.Addr
+	}
 
 	// I thought about using serverName instead of addr below, but decided against that as
 	// having multiple CA certs for one hostname is likely when you have services running on
