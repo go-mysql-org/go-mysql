@@ -81,11 +81,11 @@ func (p RowData) ParseBinary(f []*Field, dst []FieldValue) ([]FieldValue, error)
 	}
 	data := dst[:len(f)]
 
-	if p[0] != OK_HEADER {
+	pos := 1 + ((len(f) + 7 + 2) >> 3)
+
+	if len(p) < pos || p[0] != OK_HEADER {
 		return nil, ErrMalformPacket
 	}
-
-	pos := 1 + ((len(f) + 7 + 2) >> 3)
 
 	nullBitmap := p[1:pos]
 
@@ -97,6 +97,10 @@ func (p RowData) ParseBinary(f []*Field, dst []FieldValue) ([]FieldValue, error)
 		if nullBitmap[(i+2)/8]&(1<<(uint(i+2)%8)) > 0 {
 			data[i].Type = FieldValueTypeNull
 			continue
+		}
+
+		if len(p)-pos < minBinaryValueSize(f[i].Type) {
+			return nil, ErrMalformPacket
 		}
 
 		isUnsigned := f[i].Flag&UNSIGNED_FLAG != 0
@@ -190,59 +194,20 @@ func (p RowData) ParseBinary(f []*Field, dst []FieldValue) ([]FieldValue, error)
 			data[i].Type = FieldValueTypeNull
 			continue
 
-		case MYSQL_TYPE_DATE, MYSQL_TYPE_NEWDATE:
-			var num uint64
-			num, isNull, n = LengthEncodedInt(p[pos:])
-
+		case MYSQL_TYPE_DATE, MYSQL_TYPE_NEWDATE, MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIME:
+			v, isNull, n, err = LengthEncodedString(p[pos:])
 			pos += n
-
-			if isNull {
-				data[i].Type = FieldValueTypeNull
-				continue
-			}
-
-			data[i].Type = FieldValueTypeString
-			data[i].str, err = FormatBinaryDate(int(num), p[pos:])
-			pos += int(num)
-
 			if err != nil {
 				return nil, errors.Trace(err)
 			}
 
-		case MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_DATETIME:
-			var num uint64
-			num, isNull, n = LengthEncodedInt(p[pos:])
-
-			pos += n
-
 			if isNull {
 				data[i].Type = FieldValueTypeNull
 				continue
 			}
 
 			data[i].Type = FieldValueTypeString
-			data[i].str, err = FormatBinaryDateTime(int(num), p[pos:])
-			pos += int(num)
-
-			if err != nil {
-				return nil, errors.Trace(err)
-			}
-
-		case MYSQL_TYPE_TIME:
-			var num uint64
-			num, isNull, n = LengthEncodedInt(p[pos:])
-
-			pos += n
-
-			if isNull {
-				data[i].Type = FieldValueTypeNull
-				continue
-			}
-
-			data[i].Type = FieldValueTypeString
-			data[i].str, err = FormatBinaryTime(int(num), p[pos:])
-			pos += int(num)
-
+			data[i].str, err = formatBinaryTemporal(f[i].Type, v)
 			if err != nil {
 				return nil, errors.Trace(err)
 			}
@@ -253,4 +218,31 @@ func (p RowData) ParseBinary(f []*Field, dst []FieldValue) ([]FieldValue, error)
 	}
 
 	return data, nil
+}
+
+// minBinaryValueSize returns the fewest bytes a non-NULL binary protocol
+// value of type t can take: its width for a fixed-width type, and 1 for the
+// length prefix of a length-encoded one.
+func minBinaryValueSize(t uint8) int {
+	switch t {
+	case MYSQL_TYPE_NULL:
+		return 0
+	case MYSQL_TYPE_SHORT, MYSQL_TYPE_YEAR:
+		return 2
+	case MYSQL_TYPE_INT24, MYSQL_TYPE_LONG, MYSQL_TYPE_FLOAT:
+		return 4
+	case MYSQL_TYPE_LONGLONG, MYSQL_TYPE_DOUBLE:
+		return 8
+	}
+	return 1
+}
+
+func formatBinaryTemporal(t uint8, v []byte) ([]byte, error) {
+	switch t {
+	case MYSQL_TYPE_DATE, MYSQL_TYPE_NEWDATE:
+		return FormatBinaryDate(len(v), v)
+	case MYSQL_TYPE_TIME:
+		return FormatBinaryTime(len(v), v)
+	}
+	return FormatBinaryDateTime(len(v), v)
 }
