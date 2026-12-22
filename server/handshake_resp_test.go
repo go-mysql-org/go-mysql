@@ -441,7 +441,7 @@ func TestSha256PasswordPublicKeyRequestedOnce(t *testing.T) {
 	require.NoError(t, err)
 
 	keyRequest := []byte{0x01}
-	capability := uint32(mysql.CLIENT_PROTOCOL_41 | mysql.CLIENT_SECURE_CONNECTION | mysql.CLIENT_PLUGIN_AUTH)
+	capability := mysql.CLIENT_PROTOCOL_41 | mysql.CLIENT_SECURE_CONNECTION | mysql.CLIENT_PLUGIN_AUTH
 	resp := make([]byte, 4, 128) // packet header
 	resp = binary.LittleEndian.AppendUint32(resp, capability)
 	resp = append(resp, 0, 0, 0, 0)            // max packet size
