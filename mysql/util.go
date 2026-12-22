@@ -16,6 +16,7 @@ import (
 	"io"
 	mrand "math/rand"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -332,7 +333,7 @@ func DecompressMariadbData(data []byte) ([]byte, error) {
 	// reach past the length up to the capacity, so a row that runs past the
 	// data would read zeros instead of failing.
 	out := buf.Bytes()
-	return out[:len(out):len(out)], nil
+	return slices.Clip(out), nil
 }
 
 // AppendLengthEncodedInteger: encodes a uint64 value and appends it to the given bytes slice
