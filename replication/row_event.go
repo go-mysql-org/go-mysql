@@ -968,35 +968,51 @@ const RowsEventStmtEndFlag = 0x01
 
 // RowsEvent represents a MySQL rows event like DELETE_ROWS_EVENT,
 // UPDATE_ROWS_EVENT, etc.
-// RowsEvent.Rows saves the rows data, and the MySQL type to golang type mapping
-// is
-// - mysql.MYSQL_TYPE_NULL: nil
-// - mysql.MYSQL_TYPE_LONG: int32
-// - mysql.MYSQL_TYPE_TINY: int8
-// - mysql.MYSQL_TYPE_SHORT: int16
-// - mysql.MYSQL_TYPE_INT24: int32
-// - mysql.MYSQL_TYPE_LONGLONG: int64
-// - mysql.MYSQL_TYPE_NEWDECIMAL: string / "github.com/shopspring/decimal".Decimal
-// - mysql.MYSQL_TYPE_FLOAT: float32
-// - mysql.MYSQL_TYPE_DOUBLE: float64
-// - mysql.MYSQL_TYPE_BIT: int64
-// - mysql.MYSQL_TYPE_TIMESTAMP: string / time.Time
-// - mysql.MYSQL_TYPE_TIMESTAMP2: string / time.Time
-// - mysql.MYSQL_TYPE_DATETIME: string / time.Time
-// - mysql.MYSQL_TYPE_DATETIME2: string / time.Time
-// - mysql.MYSQL_TYPE_TIME: string
-// - mysql.MYSQL_TYPE_TIME2: string
-// - mysql.MYSQL_TYPE_DATE: string
-// - mysql.MYSQL_TYPE_YEAR: int
-// - mysql.MYSQL_TYPE_ENUM: int64
-// - mysql.MYSQL_TYPE_SET: int64
-// - mysql.MYSQL_TYPE_BLOB: []byte
-// - mysql.MYSQL_TYPE_VARCHAR: string
-// - mysql.MYSQL_TYPE_VAR_STRING: string
-// - mysql.MYSQL_TYPE_STRING: string
-// - mysql.MYSQL_TYPE_JSON: string / []byte / replication.JsonDiffs
-// - mysql.MYSQL_TYPE_GEOMETRY: []byte
-// - mysql.MYSQL_TYPE_VECTOR: []byte
+// RowsEvent.Rows holds the decoded rows. The Go types of the column values
+// are:
+//   - mysql.MYSQL_TYPE_NULL: nil
+//   - mysql.MYSQL_TYPE_LONG: int32 / uint32
+//   - mysql.MYSQL_TYPE_TINY: int8 / uint8
+//   - mysql.MYSQL_TYPE_SHORT: int16 / uint16
+//   - mysql.MYSQL_TYPE_INT24: int32 / uint32
+//   - mysql.MYSQL_TYPE_LONGLONG: int64 / uint64
+//   - mysql.MYSQL_TYPE_NEWDECIMAL: string / "github.com/shopspring/decimal".Decimal
+//   - mysql.MYSQL_TYPE_FLOAT: float32
+//   - mysql.MYSQL_TYPE_DOUBLE: float64
+//   - mysql.MYSQL_TYPE_BIT: int64
+//   - mysql.MYSQL_TYPE_TIMESTAMP: string / time.Time
+//   - mysql.MYSQL_TYPE_TIMESTAMP2: string / time.Time
+//   - mysql.MYSQL_TYPE_DATETIME: string / time.Time
+//   - mysql.MYSQL_TYPE_DATETIME2: string / time.Time
+//   - mysql.MYSQL_TYPE_TIME: string
+//   - mysql.MYSQL_TYPE_TIME2: string
+//   - mysql.MYSQL_TYPE_DATE: string
+//   - mysql.MYSQL_TYPE_YEAR: int
+//   - mysql.MYSQL_TYPE_ENUM: int64
+//   - mysql.MYSQL_TYPE_SET: int64
+//   - mysql.MYSQL_TYPE_BLOB: []byte
+//   - mysql.MYSQL_TYPE_VARCHAR: string
+//   - mysql.MYSQL_TYPE_VAR_STRING: string
+//   - mysql.MYSQL_TYPE_STRING: string
+//   - mysql.MYSQL_TYPE_JSON: string / []byte / replication.JsonDiffs
+//   - mysql.MYSQL_TYPE_GEOMETRY: []byte
+//   - mysql.MYSQL_TYPE_VECTOR: []byte
+//
+// The integer types are unsigned for an UNSIGNED column. That needs the
+// column signedness from the table map event ([TableMapEvent.SignednessBitmap],
+// logged with binlog_row_metadata MINIMAL or FULL). Without it, for example
+// on MySQL 5.7, on MariaDB with the default binlog_row_metadata, or when
+// TableMapOptionalMetaDecodeFunc is set, which replaces the default decoding,
+// every integer column is decoded as signed: an UNSIGNED value above the
+// signed maximum of its column type comes back as a negative number.
+//
+// The string and []byte values of CHAR, VARCHAR, BINARY, VARBINARY, TEXT,
+// BLOB, GEOMETRY and VECTOR columns are not copies: they share memory with
+// the buffer the rows were decoded from, which is [BinlogEvent.RawData]
+// except for a MariaDB compressed rows event. Treat that buffer and these
+// values as read-only. Keeping one value keeps the whole buffer in memory,
+// and for an event inside a [TransactionPayloadEvent] the whole decompressed
+// payload; copy the value with [strings.Clone] or [bytes.Clone] to avoid that.
 type RowsEvent struct {
 	// 0, 1, 2
 	Version int

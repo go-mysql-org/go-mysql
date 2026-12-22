@@ -294,7 +294,7 @@ func (e *PreviousGTIDsEvent) Decode(data []byte) error {
 	}
 	pos += 8
 
-	currentSetnr := 0
+	var lastUUID string
 	var buf strings.Builder
 	for range uuidCount {
 		if pos+16 > len(data) {
@@ -320,15 +320,17 @@ func (e *PreviousGTIDsEvent) Decode(data []byte) error {
 			}
 		}
 
-		if len(tag) > 0 {
-			buf.WriteString(":")
-			buf.WriteString(tag)
-		} else {
-			if currentSetnr != 0 {
+		// MySQL sorts entries by UUID, then tag, so one UUID's entries are adjacent
+		if uuid != lastUUID {
+			if lastUUID != "" {
 				buf.WriteString(",")
 			}
 			buf.WriteString(uuid)
-			currentSetnr++
+			lastUUID = uuid
+		}
+		if len(tag) > 0 {
+			buf.WriteString(":")
+			buf.WriteString(tag)
 		}
 
 		if pos+8 > len(data) {
@@ -354,9 +356,6 @@ func (e *PreviousGTIDsEvent) Decode(data []byte) error {
 			} else {
 				fmt.Fprintf(&buf, "%d-%d", start, stop-1)
 			}
-		}
-		if len(tag) == 0 {
-			currentSetnr++
 		}
 	}
 	e.GTIDSets = buf.String()
