@@ -409,6 +409,8 @@ func TestTransactionPayloadEventDecodeEventsErrors(t *testing.T) {
 			if tc.wantEvents >= 0 {
 				require.Len(t, events, tc.wantEvents)
 			}
+			// Only an error from fn puts the decoder back in the pool.
+			require.Nil(t, p.deferredDecoders.Get())
 			// The XID that ends the transaction never comes with an error.
 			for _, ev := range events {
 				require.NotEqual(t, XID_EVENT, ev.Header.EventType)
@@ -519,6 +521,7 @@ func TestTransactionPayloadEventDecodeEventsConcurrent(t *testing.T) {
 		p.SetPayloadDecoderMaxWindowSize(uint64(4+4*(i%2)) << 20)
 		_, err := collectEvents(parsePayloadEvent(t, p, raw))
 		require.NoError(t, err)
+		p.Close()
 	}
 	wg.Wait()
 	for i := range results {
@@ -552,28 +555,94 @@ func TestTransactionPayloadEventDecodeEventsWindowLimitChange(t *testing.T) {
 }
 
 // TestTransactionPayloadEventDecodeEventsReusesDecoders checks that calls do
-// not each allocate a decoder with a window: the fixture's frame asks for
-// 2 MiB, and a new decoder allocates about 2.5 MB. Under -race, sync.Pool
-// drops a quarter of what it is given, which still averages well below that.
+// not each allocate a decoder with a window, also when fn returns an error:
+// the fixture's frame asks for 2 MiB, and a new decoder allocates about
+// 2.5 MB. Under -race, sync.Pool drops a quarter of what it is given, which
+// still averages well below that.
 func TestTransactionPayloadEventDecodeEventsReusesDecoders(t *testing.T) {
 	stream := fixtureStream(t)
 	raw := rawPayloadEvent(5000, ZSTD, uint64(len(stream)), newTestTransactionPayloadEvent().Payload)
+	errStop := errors.New("stop")
+	for _, stop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("error from fn=%v", stop), func(t *testing.T) {
+			p := payloadParser(true)
+			decode := func() {
+				var calls int
+				err := parsePayloadEvent(t, p, raw).DecodeEvents(func(*BinlogEvent) error {
+					if calls++; stop && calls == 3 {
+						return errStop
+					}
+					return nil
+				})
+				if stop {
+					require.Same(t, errStop, err)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			decode()
+
+			const calls = 100
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			before := ms.TotalAlloc
+			for range calls {
+				decode()
+			}
+			runtime.ReadMemStats(&ms)
+			perCall := (ms.TotalAlloc - before) / calls
+			t.Logf("%d bytes allocated per call", perCall)
+			require.Less(t, perCall, uint64(3<<19))
+		})
+	}
+}
+
+// TestTransactionPayloadEventDecodeEventsAfterCallbackError checks that a
+// decoder that fn stopped inside a multi-block frame, and that went back to
+// the pool, decodes the next call correctly.
+func TestTransactionPayloadEventDecodeEventsAfterCallbackError(t *testing.T) {
+	padded := paddedStream(t)
+	raw := rawPayloadEvent(5000, ZSTD, uint64(len(padded)), streamFrame(t, padded))
+	eager := parsePayloadEvent(t, payloadParser(false), raw)
+	e := parsePayloadEvent(t, payloadParser(true), raw)
+	errStop := errors.New("stop")
+	for stopAt := 1; stopAt <= len(eager.Events); stopAt++ {
+		var calls int
+		err := e.DecodeEvents(func(*BinlogEvent) error {
+			if calls++; calls == stopAt {
+				return errStop
+			}
+			return nil
+		})
+		require.Same(t, errStop, err)
+
+		events, err := collectEvents(e)
+		require.NoError(t, err)
+		require.Equal(t, eager.Events, events, "after a stop at event %d", stopAt)
+	}
+}
+
+// TestTransactionPayloadEventDecodeEventsAfterClose checks that Close drops
+// the parser's pool of deferred decoders, that an event decoded before Close
+// still decodes, and that the next Decode creates a new pool.
+func TestTransactionPayloadEventDecodeEventsAfterClose(t *testing.T) {
+	stream := fixtureStream(t)
+	raw := rawPayloadEvent(5000, ZSTD, uint64(len(stream)), newTestTransactionPayloadEvent().Payload)
 	p := payloadParser(true)
-	_, err := collectEvents(parsePayloadEvent(t, p, raw))
+	before := parsePayloadEvent(t, p, raw)
+	_, err := collectEvents(before)
+	require.NoError(t, err)
+	require.NotNil(t, p.deferredDecoders)
+
+	p.Close()
+	require.Nil(t, p.deferredDecoders)
+	_, err = collectEvents(before)
 	require.NoError(t, err)
 
-	const calls = 100
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	before := ms.TotalAlloc
-	for range calls {
-		_, err := collectEvents(parsePayloadEvent(t, p, raw))
-		require.NoError(t, err)
-	}
-	runtime.ReadMemStats(&ms)
-	perCall := (ms.TotalAlloc - before) / calls
-	t.Logf("%d bytes allocated per call", perCall)
-	require.Less(t, perCall, uint64(3<<19))
+	after := parsePayloadEvent(t, p, raw)
+	require.NotNil(t, p.deferredDecoders)
+	_, err = collectEvents(after)
+	require.NoError(t, err)
 }
 
 func TestTransactionPayloadEventDecodeEventsNoPosition(t *testing.T) {
@@ -643,6 +712,23 @@ func TestTransactionPayloadEventDecodeEventsAllocation(t *testing.T) {
 		require.ErrorContains(t, err, "payload decompresses to 19 bytes, less than its uncompressed size")
 	}
 	require.Less(t, ms.TotalAlloc-before, uint64(4<<20))
+}
+
+// TestInnerEventBufferSize checks the growth of the buffer for an inner event,
+// also where 8*n overflows int: 1<<32 on 32-bit platforms, which the buffer
+// reaches after 512 MiB, and math.MaxInt on all.
+func TestInnerEventBufferSize(t *testing.T) {
+	for _, tc := range []struct{ n, size, want int }{
+		{1 << 20, 100 << 20, 8 << 20},
+		{1 << 20, 8<<20 + 1, 8 << 20},
+		{1 << 20, 8 << 20, 8 << 20},
+		{1 << 20, 8<<20 - 1, 8<<20 - 1},
+		{8 << 20, 10 << 20, 10 << 20},
+		{512 << 20, math.MaxInt32, math.MaxInt32},
+		{math.MaxInt/8 + 1, math.MaxInt, math.MaxInt},
+	} {
+		require.Equal(t, tc.want, innerEventBufferSize(tc.n, tc.size), "n %d, size %d", tc.n, tc.size)
+	}
 }
 
 // TestTransactionPayloadEventDecodeTwice checks that Decode on an event that

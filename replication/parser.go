@@ -54,8 +54,9 @@ type BinlogParser struct {
 	// goroutine, so it is a sync.Pool; the parser's events share it through
 	// their copy of its options. Its decoders run synchronously (concurrency
 	// 1) and start no goroutines, so the GC reclaims them without Close.
-	// SetPayloadDecoderMaxWindowSize drops it, so that a decoder is reused
-	// only with the limit it was built with. Decode creates it.
+	// Close drops it, and so does SetPayloadDecoderMaxWindowSize, so that a
+	// decoder is reused only with the limit it was built with. Decode creates
+	// it.
 	deferredDecoders *sync.Pool
 
 	// decoderPool caches the zstd decoder used to decompress
@@ -98,9 +99,11 @@ func (p *BinlogParser) Reset() {
 
 // Close evicts the decoder cached in decoderPool, releasing its buffers
 // immediately instead of keeping them until the parser itself becomes
-// unreachable. The parser stays usable: the next getPayloadDecoder
-// rebuilds a decoder lazily.
+// unreachable, and drops the pool of deferred decoders. The parser stays
+// usable: the next getPayloadDecoder rebuilds a decoder lazily, and the next
+// Decode a pool. Events decoded before Close keep their pool.
 func (p *BinlogParser) Close() {
+	p.deferredDecoders = nil
 	if p.decoderPool == nil {
 		return
 	}
@@ -372,8 +375,9 @@ func (p *BinlogParser) getDeferredDecoder() (*zstd.Decoder, error) {
 	return d, nil
 }
 
-// putDeferredDecoder returns a decoder that decoded a payload without error
-// to deferredDecoders. After an error, close the decoder instead.
+// putDeferredDecoder returns a decoder to deferredDecoders after it decoded a
+// payload, or after fn returned an error. After any other error, close the
+// decoder instead.
 func (p *BinlogParser) putDeferredDecoder(d *zstd.Decoder) {
 	if p.deferredDecoders == nil {
 		d.Close()

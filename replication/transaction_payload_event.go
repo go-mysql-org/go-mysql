@@ -348,15 +348,23 @@ func (e *TransactionPayloadEvent) decodeEventsDeferred(fn OnEventFunc) error {
 	if err != nil {
 		return err
 	}
+	var fnFailed bool
 	if err = decoder.Reset(bytes.NewReader(e.Payload)); err == nil {
-		err = e.streamEvents(decoder, fn)
+		err = e.streamEvents(decoder, func(event *BinlogEvent) error {
+			fnErr := fn(event)
+			fnFailed = fnErr != nil
+			return fnErr
+		})
 	}
-	if err != nil {
+	// An error from fn leaves the decoder inside the payload, and the next
+	// Reset starts it over, so it goes back to the pool. After any other
+	// error, close it, as decodePayload does after a decompression error.
+	if err != nil && !fnFailed {
 		decoder.Close()
 		return err
 	}
 	e.options.putDeferredDecoder(decoder)
-	return nil
+	return err
 }
 
 // streamEvents passes the events in the decompressed payload to fn.
@@ -434,10 +442,19 @@ func readInnerEvent(r io.Reader, size int) ([]byte, error) {
 		if n == size {
 			return data, nil
 		}
-		grown := make([]byte, min(size, 8*n))
+		grown := make([]byte, innerEventBufferSize(n, size))
 		copy(grown, data)
 		data = grown
 	}
+}
+
+// innerEventBufferSize returns min(8*n, size), the size of the buffer for an
+// event of size bytes after n bytes have been read, without overflowing int.
+func innerEventBufferSize(n, size int) int {
+	if n <= (size-1)/8 { // 8*n < size
+		return 8 * n
+	}
+	return size
 }
 
 // parseInnerEvent parses the event at offset in the decompressed payload.
