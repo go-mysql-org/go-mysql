@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"sync"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 )
@@ -38,8 +37,8 @@ type TransactionPayloadEvent struct {
 	// parser used to decode the decompressed payload inherits its
 	// user-settable options (UseDecimal, RenderJSONAsMySQLText, ...) so
 	// that compressed and uncompressed rows decode identically. The
-	// parent also owns the decoder pool used by decodePayload, so it
-	// must be set before decoding.
+	// parent also owns the decoder pools used by decodePayload and
+	// DecodeEvents, so it must be set before decoding.
 	parent           *BinlogParser
 	Size             uint64
 	UncompressedSize uint64
@@ -51,7 +50,7 @@ type TransactionPayloadEvent struct {
 
 	// deferred is set by Decode when the parser defers payload decoding.
 	// options is then a copy of the parser's options, taken in Decode, from
-	// which DecodeEvents builds its inner parser and takes its decoders.
+	// which DecodeEvents builds its inner parser and takes its window limit.
 	deferred bool
 	options  *BinlogParser
 	// logPos and eventSize come from the event's header, so that
@@ -102,9 +101,6 @@ func (e *TransactionPayloadEvent) Decode(data []byte) error {
 		return err
 	}
 	if e.parent != nil && e.parent.deferTransactionPayloadDecoding {
-		if e.parent.deferredDecoders == nil {
-			e.parent.deferredDecoders = new(sync.Pool)
-		}
 		e.deferred = true
 		e.options = e.parent.cloneForPayloadDecode()
 		return nil
@@ -339,12 +335,7 @@ func (e *TransactionPayloadEvent) decodeEventsDeferred(fn OnEventFunc) error {
 		return err
 	}
 
-	// The decoder runs on this goroutine (concurrency 1), and it checks the
-	// window of a single-segment frame, which is the frame's content size.
-	// It reads from a bytes.Reader, not a bytes.Buffer, which zstd would
-	// decode whole while it is smaller than WithDecodeBuffersBelow, and a
-	// small payload can hold a large transaction.
-	decoder, err := e.options.getDeferredDecoder()
+	decoder, err := e.parent.getDeferredDecoder(e.options.payloadDecoderMaxWindowSize)
 	if err != nil {
 		return err
 	}
@@ -363,7 +354,7 @@ func (e *TransactionPayloadEvent) decodeEventsDeferred(fn OnEventFunc) error {
 		decoder.Close()
 		return err
 	}
-	e.options.putDeferredDecoder(decoder)
+	e.parent.putDeferredDecoder(decoder)
 	return err
 }
 

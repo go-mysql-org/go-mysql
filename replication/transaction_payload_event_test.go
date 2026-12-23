@@ -3,7 +3,6 @@ package replication
 import (
 	"runtime"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -125,10 +124,6 @@ func TestBinlogParserCloneForPayloadDecode(t *testing.T) {
 	// clones never decode transaction payloads, so they carry no
 	// decoder pool
 	require.Nil(t, inner.decoderPool)
-	// The pool for deferred decoding is shared with the parser's events,
-	// through their copy of its options.
-	outer.deferredDecoders = new(sync.Pool)
-	require.Same(t, outer.deferredDecoders, outer.cloneForPayloadDecode().deferredDecoders)
 }
 
 // TestNewTransactionPayloadEventInheritsParent verifies that events

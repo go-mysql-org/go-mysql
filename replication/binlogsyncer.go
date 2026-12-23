@@ -207,8 +207,9 @@ type BinlogSyncerConfig struct {
 	// them one at a time on the caller's goroutine. A large transaction then
 	// takes a zstd window (see PayloadDecoderMaxWindowSize) and one event of
 	// memory instead of its whole uncompressed size plus all its events, and
-	// a caller can check UncompressedSize before it decodes anything. RowsEventDecodeFunc and TableMapOptionalMetaDecodeFunc must
-	// then be safe for concurrent use. Default false: events are decoded into
+	// a caller can check UncompressedSize before it decodes anything.
+	// RowsEventDecodeFunc and TableMapOptionalMetaDecodeFunc must then be
+	// safe for concurrent use. Default false: events are decoded into
 	// Events.
 	DeferTransactionPayloadDecoding bool
 

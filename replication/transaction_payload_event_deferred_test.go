@@ -419,24 +419,41 @@ func TestTransactionPayloadEventDecodeEventsErrors(t *testing.T) {
 	}
 }
 
+// TestTransactionPayloadEventDecodeEventsCallbackError checks that an error
+// from fn stops DecodeEvents and comes back as is, and that the event then
+// decodes again in full. With deferred decoding, the decoder that fn stopped,
+// also inside a multi-block frame, goes back to the pool for the next call.
 func TestTransactionPayloadEventDecodeEventsCallbackError(t *testing.T) {
 	stream := fixtureStream(t)
-	raw := rawPayloadEvent(5000, ZSTD, uint64(len(stream)), newTestTransactionPayloadEvent().Payload)
+	padded := paddedStream(t)
+	payloads := []struct {
+		name string
+		raw  []byte
+	}{
+		{"fixture", rawPayloadEvent(5000, ZSTD, uint64(len(stream)), newTestTransactionPayloadEvent().Payload)},
+		{"multi-block frame", rawPayloadEvent(5000, ZSTD, uint64(len(padded)), streamFrame(t, padded))},
+	}
 	errStop := errors.New("stop")
-	for _, deferred := range []bool{false, true} {
-		for _, stopAt := range []int{3, 8} {
-			t.Run(fmt.Sprintf("deferred=%v stop at %d", deferred, stopAt), func(t *testing.T) {
-				e := parsePayloadEvent(t, payloadParser(deferred), raw)
-				var calls int
-				err := e.DecodeEvents(func(*BinlogEvent) error {
-					calls++
-					if calls == stopAt {
-						return errStop
-					}
-					return nil
-				})
-				require.Same(t, errStop, err) // returned as is
-				require.Equal(t, stopAt, calls)
+	for _, payload := range payloads {
+		want := parsePayloadEvent(t, payloadParser(false), payload.raw).Events
+		for _, deferred := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s deferred=%v", payload.name, deferred), func(t *testing.T) {
+				e := parsePayloadEvent(t, payloadParser(deferred), payload.raw)
+				for stopAt := 1; stopAt <= len(want); stopAt++ {
+					var calls int
+					err := e.DecodeEvents(func(*BinlogEvent) error {
+						if calls++; calls == stopAt {
+							return errStop
+						}
+						return nil
+					})
+					require.Same(t, errStop, err) // returned as is
+					require.Equal(t, stopAt, calls)
+
+					events, err := collectEvents(e)
+					require.NoError(t, err)
+					require.Equal(t, want, events, "after a stop at event %d", stopAt)
+				}
 			})
 		}
 	}
@@ -531,13 +548,16 @@ func TestTransactionPayloadEventDecodeEventsConcurrent(t *testing.T) {
 }
 
 // TestTransactionPayloadEventDecodeEventsWindowLimitChange checks that a
-// decoder kept for reuse is not used with another window limit.
+// decoder kept for reuse is not used with another window limit, lower or
+// higher.
 func TestTransactionPayloadEventDecodeEventsWindowLimitChange(t *testing.T) {
 	padded := paddedStream(t)
 	raw := rawPayloadEvent(5000, ZSTD, uint64(len(padded)), streamFrame(t, padded, zstd.WithWindowSize(1<<20)))
+	rawWide := rawPayloadEvent(5000, ZSTD, uint64(len(padded)), streamFrame(t, padded, zstd.WithWindowSize(2<<20)))
 
 	p := payloadParser(true)
 	unlimited := parsePayloadEvent(t, p, raw)
+	wide := parsePayloadEvent(t, p, rawWide)
 	for range 3 {
 		_, err := collectEvents(unlimited)
 		require.NoError(t, err)
@@ -552,97 +572,62 @@ func TestTransactionPayloadEventDecodeEventsWindowLimitChange(t *testing.T) {
 		_, err = collectEvents(unlimited)
 		require.NoError(t, err)
 	}
+
+	// Nor is a decoder built with a limit used for an event without one.
+	p.SetPayloadDecoderMaxWindowSize(1 << 20)
+	exact := parsePayloadEvent(t, p, raw)
+	for range 3 {
+		_, err := collectEvents(exact)
+		require.NoError(t, err)
+		_, err = collectEvents(wide)
+		require.NoError(t, err)
+	}
 }
 
 // TestTransactionPayloadEventDecodeEventsReusesDecoders checks that calls do
-// not each allocate a decoder with a window, also when fn returns an error:
-// the fixture's frame asks for 2 MiB, and a new decoder allocates about
-// 2.5 MB. Under -race, sync.Pool drops a quarter of what it is given, which
-// still averages well below that.
+// not each allocate a decoder with a window, also when fn returns an error
+// and with a window limit: the fixture's frame asks for 2 MiB, and a new
+// decoder allocates about 2.5 MB. Under -race, sync.Pool drops a quarter of
+// what it is given, which still averages well below that.
 func TestTransactionPayloadEventDecodeEventsReusesDecoders(t *testing.T) {
 	stream := fixtureStream(t)
 	raw := rawPayloadEvent(5000, ZSTD, uint64(len(stream)), newTestTransactionPayloadEvent().Payload)
 	errStop := errors.New("stop")
-	for _, stop := range []bool{false, true} {
-		t.Run(fmt.Sprintf("error from fn=%v", stop), func(t *testing.T) {
-			p := payloadParser(true)
-			decode := func() {
-				var calls int
-				err := parsePayloadEvent(t, p, raw).DecodeEvents(func(*BinlogEvent) error {
-					if calls++; stop && calls == 3 {
-						return errStop
+	for _, limit := range []uint64{0, 4 << 20} {
+		for _, stop := range []bool{false, true} {
+			t.Run(fmt.Sprintf("window limit=%d error from fn=%v", limit, stop), func(t *testing.T) {
+				p := payloadParser(true)
+				p.SetPayloadDecoderMaxWindowSize(limit)
+				decode := func() {
+					var calls int
+					err := parsePayloadEvent(t, p, raw).DecodeEvents(func(*BinlogEvent) error {
+						if calls++; stop && calls == 3 {
+							return errStop
+						}
+						return nil
+					})
+					if stop {
+						require.Same(t, errStop, err)
+					} else {
+						require.NoError(t, err)
 					}
-					return nil
-				})
-				if stop {
-					require.Same(t, errStop, err)
-				} else {
-					require.NoError(t, err)
 				}
-			}
-			decode()
-
-			const calls = 100
-			var ms runtime.MemStats
-			runtime.ReadMemStats(&ms)
-			before := ms.TotalAlloc
-			for range calls {
 				decode()
-			}
-			runtime.ReadMemStats(&ms)
-			perCall := (ms.TotalAlloc - before) / calls
-			t.Logf("%d bytes allocated per call", perCall)
-			require.Less(t, perCall, uint64(3<<19))
-		})
+
+				const calls = 100
+				var ms runtime.MemStats
+				runtime.ReadMemStats(&ms)
+				before := ms.TotalAlloc
+				for range calls {
+					decode()
+				}
+				runtime.ReadMemStats(&ms)
+				perCall := (ms.TotalAlloc - before) / calls
+				t.Logf("%d bytes allocated per call", perCall)
+				require.Less(t, perCall, uint64(3<<19))
+			})
+		}
 	}
-}
-
-// TestTransactionPayloadEventDecodeEventsAfterCallbackError checks that a
-// decoder that fn stopped inside a multi-block frame, and that went back to
-// the pool, decodes the next call correctly.
-func TestTransactionPayloadEventDecodeEventsAfterCallbackError(t *testing.T) {
-	padded := paddedStream(t)
-	raw := rawPayloadEvent(5000, ZSTD, uint64(len(padded)), streamFrame(t, padded))
-	eager := parsePayloadEvent(t, payloadParser(false), raw)
-	e := parsePayloadEvent(t, payloadParser(true), raw)
-	errStop := errors.New("stop")
-	for stopAt := 1; stopAt <= len(eager.Events); stopAt++ {
-		var calls int
-		err := e.DecodeEvents(func(*BinlogEvent) error {
-			if calls++; calls == stopAt {
-				return errStop
-			}
-			return nil
-		})
-		require.Same(t, errStop, err)
-
-		events, err := collectEvents(e)
-		require.NoError(t, err)
-		require.Equal(t, eager.Events, events, "after a stop at event %d", stopAt)
-	}
-}
-
-// TestTransactionPayloadEventDecodeEventsAfterClose checks that Close drops
-// the parser's pool of deferred decoders, that an event decoded before Close
-// still decodes, and that the next Decode creates a new pool.
-func TestTransactionPayloadEventDecodeEventsAfterClose(t *testing.T) {
-	stream := fixtureStream(t)
-	raw := rawPayloadEvent(5000, ZSTD, uint64(len(stream)), newTestTransactionPayloadEvent().Payload)
-	p := payloadParser(true)
-	before := parsePayloadEvent(t, p, raw)
-	_, err := collectEvents(before)
-	require.NoError(t, err)
-	require.NotNil(t, p.deferredDecoders)
-
-	p.Close()
-	require.Nil(t, p.deferredDecoders)
-	_, err = collectEvents(before)
-	require.NoError(t, err)
-
-	after := parsePayloadEvent(t, p, raw)
-	require.NotNil(t, p.deferredDecoders)
-	_, err = collectEvents(after)
-	require.NoError(t, err)
 }
 
 func TestTransactionPayloadEventDecodeEventsNoPosition(t *testing.T) {
@@ -684,7 +669,7 @@ func TestTransactionPayloadEventDecodeEventsNoGoroutine(t *testing.T) {
 		if calls++; calls == 1 {
 			buf := make([]byte, 1<<20)
 			n := runtime.Stack(buf, true)
-			require.NotContains(t, string(buf[:n]), "startStreamDecoder")
+			require.NotContains(t, string(buf[:n]), "github.com/klauspost/compress/zstd")
 		}
 		return nil
 	})
