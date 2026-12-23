@@ -95,22 +95,10 @@ func (ta *Table) AddColumn(name string, columnType string, collation string, ext
 		ta.Columns[index].Type = TYPE_DECIMAL
 	} else if strings.HasPrefix(columnType, "enum") {
 		ta.Columns[index].Type = TYPE_ENUM
-		ta.Columns[index].EnumValues = strings.Split(strings.ReplaceAll(
-			strings.TrimSuffix(
-				strings.TrimPrefix(
-					columnType, "enum("),
-				")"),
-			"'", ""),
-			",")
+		ta.Columns[index].EnumValues = parseMembers(columnType)
 	} else if strings.HasPrefix(columnType, "set") {
 		ta.Columns[index].Type = TYPE_SET
-		ta.Columns[index].SetValues = strings.Split(strings.ReplaceAll(
-			strings.TrimSuffix(
-				strings.TrimPrefix(
-					columnType, "set("),
-				")"),
-			"'", ""),
-			",")
+		ta.Columns[index].SetValues = parseMembers(columnType)
 	} else if strings.HasPrefix(columnType, "binary") {
 		ta.Columns[index].Type = TYPE_BINARY
 		size := getSizeFromColumnType(columnType)
@@ -147,7 +135,9 @@ func (ta *Table) AddColumn(name string, columnType string, collation string, ext
 		ta.Columns[index].MaxSize = getSizeFromColumnType(columnType)
 	}
 
-	if strings.Contains(columnType, "unsigned") || strings.Contains(columnType, "zerofill") {
+	// The members of an ENUM or SET are free text and can contain these words.
+	isEnumOrSet := ta.Columns[index].Type == TYPE_ENUM || ta.Columns[index].Type == TYPE_SET
+	if !isEnumOrSet && (strings.Contains(columnType, "unsigned") || strings.Contains(columnType, "zerofill")) {
 		ta.Columns[index].IsUnsigned = true
 		ta.UnsignedColumns = append(ta.UnsignedColumns, index)
 	}
@@ -171,6 +161,56 @@ func (ta *Table) AddColumn(name string, columnType string, collation string, ext
 			ta.Columns[index].IsAutoUpdating = true
 		}
 	}
+}
+
+// parseMembers returns the members of an ENUM or SET column type in the format
+// of SHOW COLUMNS, for example enum('a','b,c'). The server doubles a single
+// quote inside a member and escapes a backslash, newline, carriage return and
+// NUL byte with a backslash.
+func parseMembers(columnType string) []string {
+	var members []string
+	var member []byte
+	inMember := false
+
+	for i := 0; i < len(columnType); i++ {
+		ch := columnType[i]
+		if !inMember {
+			if ch == '\'' {
+				inMember = true
+				member = member[:0]
+			}
+			continue
+		}
+
+		hasNext := i+1 < len(columnType)
+		switch {
+		case ch == '\'' && hasNext && columnType[i+1] == '\'':
+			member = append(member, '\'')
+			i++
+		case ch == '\'':
+			members = append(members, string(member))
+			inMember = false
+		case ch == '\\' && hasNext:
+			i++
+			member = append(member, unescapeMemberChar(columnType[i]))
+		default:
+			member = append(member, ch)
+		}
+	}
+
+	return members
+}
+
+func unescapeMemberChar(ch byte) byte {
+	switch ch {
+	case 'n':
+		return '\n'
+	case 'r':
+		return '\r'
+	case '0':
+		return 0
+	}
+	return ch
 }
 
 func getSizeFromColumnType(columnType string) uint {
