@@ -50,16 +50,26 @@ type Event interface {
 type EventError struct {
 	Header *EventHeader
 
-	// Error message
-	Err string
-
 	// Event data. Error() reports only its length, because the data can be
 	// large and can hold row values.
 	Data []byte
+
+	// err is the error the event failed to decode with.
+	err error
 }
 
 func (e *EventError) Error() string {
-	return fmt.Sprintf("Header %#v, Data length %d, Err: %v", e.Header, len(e.Data), e.Err)
+	var msg string
+	if e.err != nil {
+		msg = e.err.Error()
+	}
+	return fmt.Sprintf("Header %#v, Data length %d, Err: %s", e.Header, len(e.Data), msg)
+}
+
+// Unwrap returns the error the event failed to decode with, so errors.Is and
+// errors.As can match it, or nil if the EventError was built without one.
+func (e *EventError) Unwrap() error {
+	return e.err
 }
 
 type EventHeader struct {
@@ -284,7 +294,7 @@ func (e *PreviousGTIDsEvent) Decode(data []byte) error {
 	}
 	pos += 8
 
-	currentSetnr := 0
+	var lastUUID string
 	var buf strings.Builder
 	for range uuidCount {
 		if pos+16 > len(data) {
@@ -310,15 +320,17 @@ func (e *PreviousGTIDsEvent) Decode(data []byte) error {
 			}
 		}
 
-		if len(tag) > 0 {
-			buf.WriteString(":")
-			buf.WriteString(tag)
-		} else {
-			if currentSetnr != 0 {
+		// MySQL sorts entries by UUID, then tag, so one UUID's entries are adjacent
+		if uuid != lastUUID {
+			if lastUUID != "" {
 				buf.WriteString(",")
 			}
 			buf.WriteString(uuid)
-			currentSetnr++
+			lastUUID = uuid
+		}
+		if len(tag) > 0 {
+			buf.WriteString(":")
+			buf.WriteString(tag)
 		}
 
 		if pos+8 > len(data) {
@@ -344,9 +356,6 @@ func (e *PreviousGTIDsEvent) Decode(data []byte) error {
 			} else {
 				fmt.Fprintf(&buf, "%d-%d", start, stop-1)
 			}
-		}
-		if len(tag) == 0 {
-			currentSetnr++
 		}
 	}
 	e.GTIDSets = buf.String()

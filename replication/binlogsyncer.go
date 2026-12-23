@@ -55,14 +55,21 @@ type BinlogSyncerConfig struct {
 	// If not nil, use the provided tls.Config to connect to the database using TLS/SSL.
 	TLSConfig *tls.Config `json:"-"`
 
-	// Use replication.Time structure for timestamp and datetime.
-	// We will use Local location for timestamp and UTC location for datetime.
+	// ParseTime returns TIMESTAMP and DATETIME values as time.Time instead of
+	// string, in the Local location for TIMESTAMP and in UTC for DATETIME.
+	//
+	// Some of these values are still returned as a string: a zero value (with
+	// or without fractional seconds), a DATETIME with a zero month or day or
+	// with a day that does not exist in its month, and a DATETIME before
+	// 1970-01-01 00:00:00, unless the column still has the pre-5.6.4 format
+	// (MYSQL_TYPE_DATETIME). Use a type switch rather than an unchecked
+	// v.(time.Time). See [RowsEvent] for the Go types of all column types.
 	ParseTime bool
 
 	// If ParseTime is false, convert TIMESTAMP into this specified timezone. If
 	// ParseTime is true, this option will have no effect and TIMESTAMP data will
 	// be parsed into the local timezone and a full time.Time struct will be
-	// returned.
+	// returned, except for a zero TIMESTAMP (see ParseTime).
 	//
 	// Note that MySQL TIMESTAMP columns are offset from the machine local
 	// timezone while DATETIME columns are offset from UTC. This is consistent

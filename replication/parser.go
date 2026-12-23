@@ -545,7 +545,7 @@ func (p *BinlogParser) parseEvent(h *EventHeader, data []byte, rawData []byte) (
 	}
 
 	if err != nil {
-		return nil, &EventError{h, err.Error(), data}
+		return nil, &EventError{Header: h, Data: data, err: err}
 	}
 
 	if te, ok := e.(*TableMapEvent); ok {
