@@ -1,6 +1,9 @@
 package replication
 
 import (
+	"bytes"
+	"compress/flate"
+	"compress/zlib"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -242,6 +245,7 @@ func readLengthEncodedString(b []byte) (v []byte, n int, ok bool) {
 	MYSQL_TYPE_FLOAT
 	MYSQL_TYPE_DOUBLE
 	MYSQL_TYPE_BLOB
+	MYSQL_TYPE_BLOB_COMPRESSED
 	MYSQL_TYPE_GEOMETRY
 	MYSQL_TYPE_VECTOR
 
@@ -252,6 +256,7 @@ func readLengthEncodedString(b []byte) (v []byte, n int, ok bool) {
 
 	2 byte
 	MYSQL_TYPE_VARCHAR
+	MYSQL_TYPE_VARCHAR_COMPRESSED
 	MYSQL_TYPE_BIT
 	MYSQL_TYPE_NEWDECIMAL
 	MYSQL_TYPE_VAR_STRING
@@ -288,6 +293,7 @@ func (e *TableMapEvent) decodeMeta(data []byte) error {
 			pos += 2
 		case mysql.MYSQL_TYPE_VAR_STRING,
 			mysql.MYSQL_TYPE_VARCHAR,
+			mysql.MYSQL_TYPE_VARCHAR_COMPRESSED,
 			mysql.MYSQL_TYPE_BIT:
 			if len(data)-pos < 2 {
 				return errTableMapTruncated(fmt.Sprintf("metadata of column %d", i))
@@ -295,6 +301,7 @@ func (e *TableMapEvent) decodeMeta(data []byte) error {
 			e.ColumnMeta[i] = binary.LittleEndian.Uint16(data[pos:])
 			pos += 2
 		case mysql.MYSQL_TYPE_BLOB,
+			mysql.MYSQL_TYPE_BLOB_COMPRESSED,
 			mysql.MYSQL_TYPE_DOUBLE,
 			mysql.MYSQL_TYPE_FLOAT,
 			mysql.MYSQL_TYPE_GEOMETRY,
@@ -918,7 +925,9 @@ func (e *TableMapEvent) IsCharacterColumn(i int) bool {
 	case mysql.MYSQL_TYPE_STRING,
 		mysql.MYSQL_TYPE_VAR_STRING,
 		mysql.MYSQL_TYPE_VARCHAR,
-		mysql.MYSQL_TYPE_BLOB:
+		mysql.MYSQL_TYPE_VARCHAR_COMPRESSED,
+		mysql.MYSQL_TYPE_BLOB,
+		mysql.MYSQL_TYPE_BLOB_COMPRESSED:
 		return true
 
 	case mysql.MYSQL_TYPE_GEOMETRY:
@@ -997,6 +1006,8 @@ const RowsEventStmtEndFlag = 0x01
 //   - mysql.MYSQL_TYPE_JSON: string / []byte / replication.JsonDiffs
 //   - mysql.MYSQL_TYPE_GEOMETRY: []byte
 //   - mysql.MYSQL_TYPE_VECTOR: []byte
+//   - mysql.MYSQL_TYPE_VARCHAR_COMPRESSED: string, decompressed
+//   - mysql.MYSQL_TYPE_BLOB_COMPRESSED: []byte, decompressed
 //
 // The integer types are unsigned for an UNSIGNED column. That needs the
 // column signedness from the table map event ([TableMapEvent.SignednessBitmap],
@@ -1609,6 +1620,18 @@ func (e *RowsEvent) decodeValue(data []byte, tp byte, meta uint16, isPartial boo
 		v, n = decodeString(data, length)
 	case mysql.MYSQL_TYPE_STRING:
 		v, n = decodeString(data, length)
+	case mysql.MYSQL_TYPE_VARCHAR_COMPRESSED:
+		var s string
+		s, n = decodeString(data, int(meta))
+		var b []byte
+		b, err = decompressMariadbColumn(utils.StringToByteSlice(s))
+		v = utils.ByteSliceToString(b)
+	case mysql.MYSQL_TYPE_BLOB_COMPRESSED:
+		var b []byte
+		b, n, err = decodeBlob(data, meta)
+		if err == nil {
+			v, err = decompressMariadbColumn(b)
+		}
 	case mysql.MYSQL_TYPE_JSON:
 		// Refer: https://github.com/shyiko/mysql-binlog-connector-java/blob/master/src/main/java/com/github/shyiko/mysql/binlog/event/deserialization/AbstractRowsEventDataDeserializer.java#L404
 		length = int(mysql.FixedLengthInt(data[0:meta]))
@@ -1673,6 +1696,55 @@ func decodeString(data []byte, length int) (v string, n int) {
 	}
 
 	return v, n
+}
+
+// decompressMariadbColumn returns the value of a MariaDB COMPRESSED column as
+// stored in a rows event. An empty value takes no bytes. Otherwise bits 4-7 of
+// the first byte are the compression method: 0 means the value follows as is, 8
+// means zlib. For zlib, bits 0-2 are the number of bytes of the big-endian
+// uncompressed length that follows, and bit 3 is set when the compressed data
+// has no zlib wrapper, the server default.
+// See Field_longstr::compress in MariaDB's sql/field.cc.
+func decompressMariadbColumn(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return data, nil
+	}
+
+	switch method := data[0] >> 4; method {
+	case 0:
+		return data[1:], nil
+	case 8:
+	default:
+		return nil, errors.Errorf("MariaDB compressed column: unknown compression method %d", method)
+	}
+
+	lenSize := int(data[0] & 0x07)
+	if lenSize < 1 || lenSize > 4 || len(data) < 1+lenSize {
+		return nil, errors.Errorf("MariaDB compressed column: invalid header %#02x of a %d-byte value", data[0], len(data))
+	}
+	size := mysql.BFixedLengthInt(data[1 : 1+lenSize])
+
+	var r io.ReadCloser
+	if src := bytes.NewReader(data[1+lenSize:]); data[0]&0x08 != 0 {
+		r = flate.NewReader(src)
+	} else {
+		var err error
+		if r, err = zlib.NewReader(src); err != nil {
+			return nil, err
+		}
+	}
+	defer r.Close()
+
+	// ReadAll grows the buffer with the data that really decompresses, so a
+	// wrong length does not make it allocate that much up front.
+	v, err := io.ReadAll(io.LimitReader(r, int64(size)))
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(v)) != size {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return v, nil
 }
 
 // ref: https://github.com/mysql/mysql-server/blob/a9b0c712de3509d8d08d3ba385d41a4df6348775/strings/decimal.c#L137
