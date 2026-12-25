@@ -294,6 +294,21 @@ func TestDecodeDecimal(t *testing.T) {
 	}
 }
 
+func TestDecodeDecimalInvalidDigits(t *testing.T) {
+	for _, tc := range []struct {
+		data                []byte
+		precision, decimals int
+	}{
+		// 4 bytes hold 9 digits, but these hold 1000000000.
+		{[]byte{0xbb, 0x9a, 0xca, 0x00}, 9, 0},
+		{[]byte{0x81, 0x3b, 0x9a, 0xca, 0x00}, 10, 0},
+		{[]byte{0x81, 0x3b, 0x9a, 0xca, 0x00}, 10, 9},
+	} {
+		_, _, err := decodeDecimal(tc.data, tc.precision, tc.decimals, false)
+		require.ErrorContains(t, err, "invalid decimal", "DECIMAL(%d,%d)", tc.precision, tc.decimals)
+	}
+}
+
 func TestLastNull(t *testing.T) {
 	// Table format:
 	// desc funnytable;

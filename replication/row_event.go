@@ -1738,6 +1738,10 @@ func decodeDecimalDecompressValue(compIndx int, data []byte, mask uint8) (size i
 	return size, value
 }
 
+// maxDecimalGroup is the largest value of the 4 bytes that hold
+// digitsPerInteger digits.
+const maxDecimalGroup = 999999999
+
 var zeros = [digitsPerInteger]byte{48, 48, 48, 48, 48, 48, 48, 48, 48}
 
 func decodeDecimal(data []byte, precision int, decimals int, useDecimal bool) (any, int, error) {
@@ -1782,6 +1786,9 @@ func decodeDecimal(data []byte, precision int, decimals int, useDecimal bool) (a
 
 	for range uncompIntegral {
 		value = binary.BigEndian.Uint32(data[pos:]) ^ mask
+		if value > maxDecimalGroup {
+			return nil, 0, errors.New("invalid decimal: 4 bytes with more than 9 digits")
+		}
 		pos += 4
 		if zeroLeading {
 			if value != 0 {
@@ -1804,6 +1811,9 @@ func decodeDecimal(data []byte, precision int, decimals int, useDecimal bool) (a
 
 		for range uncompFractional {
 			value = binary.BigEndian.Uint32(data[pos:]) ^ mask
+			if value > maxDecimalGroup {
+				return nil, 0, errors.New("invalid decimal: 4 bytes with more than 9 digits")
+			}
 			pos += 4
 			toWrite := strconv.FormatUint(uint64(value), 10)
 			res.Write(zeros[:digitsPerInteger-len(toWrite)])
