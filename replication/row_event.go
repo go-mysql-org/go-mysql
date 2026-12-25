@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1263,6 +1264,9 @@ func (e *RowsEvent) DecodeData(pos int, data []byte) (err2 error) {
 		}
 		pos = 0
 	}
+	// Without spare capacity, a length in the data that is too long cannot
+	// read what follows the event in its buffer.
+	data = slices.Clip(data)
 
 	// Rows_log_event::print_verbose()
 
