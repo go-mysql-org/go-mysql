@@ -259,18 +259,15 @@ func (e *TransactionPayloadEvent) decodePayload() error {
 	}
 	parser.format = e.innerFormat()
 
-	offset := uint32(0)
-	for {
-		payloadUncompressedLength := uint32(len(payloadUncompressed))
-		if offset+13 > payloadUncompressedLength {
-			break
-		}
+	offset := 0
+	for len(payloadUncompressed)-offset >= 13 {
 		eventLength := binary.LittleEndian.Uint32(payloadUncompressed[offset+9 : offset+13])
-		if offset+eventLength > payloadUncompressedLength {
+		// Compare as uint64: eventLength may not fit into a 32-bit int.
+		if uint64(eventLength) > uint64(len(payloadUncompressed)-offset) {
 			return fmt.Errorf("Event length of %d with offset %d in uncompressed payload exceeds payload length of %d",
-				eventLength, offset, payloadUncompressedLength)
+				eventLength, offset, len(payloadUncompressed))
 		}
-		data := payloadUncompressed[offset : offset+eventLength]
+		data := payloadUncompressed[offset : offset+int(eventLength)]
 
 		pe, err := parser.Parse(data)
 		if err != nil {
@@ -278,7 +275,7 @@ func (e *TransactionPayloadEvent) decodePayload() error {
 		}
 		e.Events = append(e.Events, pe)
 
-		offset += eventLength
+		offset += int(eventLength)
 	}
 
 	return nil
