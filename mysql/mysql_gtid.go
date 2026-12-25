@@ -372,6 +372,41 @@ func (s *MysqlGTIDSet) String() string {
 	return sb.String()
 }
 
+// Minus removes the GTIDs in o from s, like GTID_SUBTRACT(s, o) in MySQL.
+// UUIDs and tags that have no GTIDs left are removed from s.
+//
+// Minus changes the map *s in place, like Update. It does not change a tag map
+// or an IntervalSlice: each UUID of s that is also in o gets a new tag map. So
+// o stays the same even if it shares tag maps or intervals with s, unless it
+// is the same map as *s: s.Minus(*s) leaves s, and so o, empty. The error is
+// always nil.
+func (s *MysqlGTIDSet) Minus(o MysqlGTIDSet) error {
+	for uuid, oTags := range o {
+		sTags, ok := (*s)[uuid]
+		if !ok {
+			continue
+		}
+		// Build a fresh tag map so any tag map shared with o is left untouched.
+		newTags := make(map[Tag]IntervalSlice, len(sTags))
+		for tag, sIntervals := range sTags {
+			oIntervals, ok := oTags[tag]
+			if !ok {
+				newTags[tag] = sIntervals
+				continue
+			}
+			if diff := sIntervals.Minus(oIntervals); len(diff) > 0 {
+				newTags[tag] = diff
+			}
+		}
+		if len(newTags) == 0 {
+			delete(*s, uuid)
+		} else {
+			(*s)[uuid] = newTags
+		}
+	}
+	return nil
+}
+
 func (s *MysqlGTIDSet) Update(GTIDStr string) error {
 	o, err := ParseMysqlGTIDSet(GTIDStr)
 	if err != nil {
