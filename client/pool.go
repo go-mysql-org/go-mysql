@@ -290,6 +290,9 @@ func (pool *Pool) getConnection(ctx context.Context) (Connection, error) {
 
 	case <-ctx.Done():
 		return Connection{}, ctx.Err()
+
+	case <-pool.ctx.Done():
+		return Connection{}, errors.Errorf("failed get conn, pool closed")
 	}
 }
 
@@ -318,8 +321,12 @@ func (pool *Pool) newConnectionProducer() {
 			if pool.synchro.stats.TotalCount >= pool.maxAlive {
 				// Can't create more connections
 				pool.synchro.Unlock()
-				time.Sleep(10 * time.Millisecond)
-				continue
+				select {
+				case <-time.After(10 * time.Millisecond):
+					continue
+				case <-pool.ctx.Done():
+					return
+				}
 			}
 			pool.synchro.stats.TotalCount++ // "Reserving" new connection
 		}
