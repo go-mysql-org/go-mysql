@@ -55,14 +55,21 @@ type BinlogSyncerConfig struct {
 	// If not nil, use the provided tls.Config to connect to the database using TLS/SSL.
 	TLSConfig *tls.Config `json:"-"`
 
-	// Use replication.Time structure for timestamp and datetime.
-	// We will use Local location for timestamp and UTC location for datetime.
+	// ParseTime returns TIMESTAMP and DATETIME values as time.Time instead of
+	// string, in the Local location for TIMESTAMP and in UTC for DATETIME.
+	//
+	// Some of these values are still returned as a string: a zero value (with
+	// or without fractional seconds), a DATETIME with a zero month or day or
+	// with a day that does not exist in its month, and a DATETIME before
+	// 1970-01-01 00:00:00, unless the column still has the pre-5.6.4 format
+	// (MYSQL_TYPE_DATETIME). Use a type switch rather than an unchecked
+	// v.(time.Time). See [RowsEvent] for the Go types of all column types.
 	ParseTime bool
 
 	// If ParseTime is false, convert TIMESTAMP into this specified timezone. If
 	// ParseTime is true, this option will have no effect and TIMESTAMP data will
 	// be parsed into the local timezone and a full time.Time struct will be
-	// returned.
+	// returned, except for a zero TIMESTAMP (see ParseTime).
 	//
 	// Note that MySQL TIMESTAMP columns are offset from the machine local
 	// timezone while DATETIME columns are offset from UTC. This is consistent
@@ -196,9 +203,28 @@ type BinlogSyncerConfig struct {
 	FillZeroLogPos bool
 
 	// PayloadDecoderConcurrency is used to control concurrency for decoding TransactionPayloadEvent.
+	// It does not apply to DeferTransactionPayloadDecoding, whose decoders use 1.
 	// Default 0,  this will be set to GOMAXPROCS.
 	// Negative values are invalid and are treated as 0 (GOMAXPROCS).
 	PayloadDecoderConcurrency int
+
+	// DeferTransactionPayloadDecoding leaves the events in a
+	// TransactionPayloadEvent (binlog_transaction_compression) compressed:
+	// Events stays empty, and TransactionPayloadEvent.DecodeEvents decodes
+	// them one at a time on the caller's goroutine. A large transaction then
+	// takes a zstd window (see PayloadDecoderMaxWindowSize) and one event of
+	// memory instead of its whole uncompressed size plus all its events, and
+	// a caller can check UncompressedSize before it decodes anything.
+	// RowsEventDecodeFunc and TableMapOptionalMetaDecodeFunc must then be
+	// safe for concurrent use. Default false: events are decoded into
+	// Events.
+	DeferTransactionPayloadDecoding bool
+
+	// PayloadDecoderMaxWindowSize is the largest zstd window that
+	// TransactionPayloadEvent.DecodeEvents accepts with
+	// DeferTransactionPayloadDecoding. A payload's frame sets its window, and
+	// the decoder holds it in memory. Default 0, zstd's default of 512 MiB.
+	PayloadDecoderMaxWindowSize uint64
 
 	// SynchronousEventHandler is used for synchronous event handling.
 	// This should not be used together with StartBackupWithHandler.
@@ -276,6 +302,8 @@ func NewBinlogSyncer(cfg BinlogSyncerConfig) *BinlogSyncer {
 	b.parser.SetRenderJSONAsMySQLText(b.cfg.RenderJSONAsMySQLText)
 	b.parser.SetVerifyChecksum(b.cfg.VerifyChecksum)
 	b.parser.SetPayloadDecoderConcurrency(cfg.PayloadDecoderConcurrency)
+	b.parser.SetDeferTransactionPayloadDecoding(cfg.DeferTransactionPayloadDecoding)
+	b.parser.SetPayloadDecoderMaxWindowSize(cfg.PayloadDecoderMaxWindowSize)
 	b.parser.SetRowsEventDecodeFunc(b.cfg.RowsEventDecodeFunc)
 	b.parser.SetTableMapOptionalMetaDecodeFunc(b.cfg.TableMapOptionalMetaDecodeFunc)
 	b.running = false
@@ -1070,8 +1098,13 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 	case *TransactionPayloadEvent:
 		// XID/Query decoded from compressed payload need GTID set attached,
 		// same as their uncompressed counterparts above; GTID event precedes
-		// payload uncompressed, so currGset already covers this transaction
+		// payload uncompressed, so currGset already covers this transaction.
+		// A deferred payload keeps the set for DecodeEvents, which may run
+		// after currGset has moved on.
 		if !b.cfg.DiscardGTIDSet {
+			if event.deferred {
+				event.gset = b.getCurrentGtidSet()
+			}
 			for _, inner := range event.Events {
 				switch innerEvent := inner.Event.(type) {
 				case *XIDEvent:
