@@ -1,7 +1,7 @@
 package replication
 
 import (
-	"encoding/base64"
+	"bytes"
 	"fmt"
 	"math"
 	"strconv"
@@ -129,6 +129,35 @@ func (ds JsonDiffs) String() string {
 		b.WriteString(d.String())
 	}
 	return b.String()
+}
+
+// JSONBinary is a JSON document in MySQL's binary format, byte for byte as
+// in the binlog. It keeps the types that JSON text cannot carry, such as
+// DECIMAL and DATETIME. See [BinlogSyncerConfig.JSONAsBinary].
+//
+// It shares memory with the event, see [RowsEvent]. fmt prints the text of
+// the document, and %x that text in hex; use []byte(b) for the raw bytes.
+// encoding/json writes the raw bytes as a base64 string; use
+// json.RawMessage(b.String()) to write the document.
+type JSONBinary []byte
+
+// String returns the document as the text that MySQL 8.0.17 and later show
+// for it, for example in SELECT. The decode options of the parser have no
+// effect on it. If b is empty or cannot be decoded, it returns "", which is
+// never the text of a document. It does not find every corrupted value.
+func (b JSONBinary) String() string {
+	d := jsonBinaryDecoder{mysqlTextMode: true, budget: len(b)}
+	if d.isDataShort(b, 1) {
+		return ""
+	}
+	v := d.decodeValue(b[0], b[1:])
+	if d.err != nil {
+		return ""
+	}
+
+	var buf bytes.Buffer
+	writeMySQLJSON(&buf, v)
+	return buf.String()
 }
 
 // MarshalJSON writes f in fixed-point notation and adds ".0" to integral
@@ -586,7 +615,7 @@ func (d *jsonBinaryDecoder) decodeOpaque(data []byte) any {
 		return d.decodeDateTime(data, false)
 	default:
 		if d.mysqlTextMode {
-			return "base64:type" + strconv.Itoa(int(tp)) + ":" + base64.StdEncoding.EncodeToString(data)
+			return jsonOpaque{tp: tp, data: data}
 		}
 		return utils.ByteSliceToString(data)
 	}

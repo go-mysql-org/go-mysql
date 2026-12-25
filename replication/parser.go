@@ -40,6 +40,7 @@ type BinlogParser struct {
 	useDecimal               bool
 	useFloatWithTrailingZero bool
 	renderJSONAsMySQLText    bool
+	jsonAsBinary             bool
 	ignoreJSONDecodeErr      bool
 	verifyChecksum           bool
 
@@ -257,6 +258,12 @@ func (p *BinlogParser) SetRenderJSONAsMySQLText(renderJSONAsMySQLText bool) {
 	p.renderJSONAsMySQLText = renderJSONAsMySQLText
 }
 
+// SetJSONAsBinary makes RowsEvents return JSON columns as [JSONBinary].
+// See [BinlogSyncerConfig.JSONAsBinary].
+func (p *BinlogParser) SetJSONAsBinary(jsonAsBinary bool) {
+	p.jsonAsBinary = jsonAsBinary
+}
+
 func (p *BinlogParser) SetIgnoreJSONDecodeError(ignoreJSONDecodeErr bool) {
 	p.ignoreJSONDecodeErr = ignoreJSONDecodeErr
 }
@@ -411,6 +418,7 @@ func (p *BinlogParser) cloneForPayloadDecode() *BinlogParser {
 	inner.useDecimal = p.useDecimal
 	inner.useFloatWithTrailingZero = p.useFloatWithTrailingZero
 	inner.renderJSONAsMySQLText = p.renderJSONAsMySQLText
+	inner.jsonAsBinary = p.jsonAsBinary
 	inner.ignoreJSONDecodeErr = p.ignoreJSONDecodeErr
 	// verifyChecksum is intentionally left at the zero value: nested
 	// events do not carry their own checksum trailers.
@@ -633,6 +641,7 @@ func (p *BinlogParser) newRowsEvent(h *EventHeader) *RowsEvent {
 	e.useDecimal = p.useDecimal
 	e.useFloatWithTrailingZero = p.useFloatWithTrailingZero
 	e.renderJSONAsMySQLText = p.renderJSONAsMySQLText
+	e.jsonAsBinary = p.jsonAsBinary
 	e.ignoreJSONDecodeErr = p.ignoreJSONDecodeErr
 
 	switch h.EventType {

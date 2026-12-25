@@ -995,7 +995,7 @@ const RowsEventStmtEndFlag = 0x01
 //   - mysql.MYSQL_TYPE_VARCHAR: string
 //   - mysql.MYSQL_TYPE_VAR_STRING: string
 //   - mysql.MYSQL_TYPE_STRING: string
-//   - mysql.MYSQL_TYPE_JSON: string / []byte / replication.JsonDiffs
+//   - mysql.MYSQL_TYPE_JSON: string / replication.JSONBinary / []byte / replication.JsonDiffs
 //   - mysql.MYSQL_TYPE_GEOMETRY: []byte
 //   - mysql.MYSQL_TYPE_VECTOR: []byte
 //
@@ -1008,12 +1008,13 @@ const RowsEventStmtEndFlag = 0x01
 // signed maximum of its column type comes back as a negative number.
 //
 // The string and []byte values of CHAR, VARCHAR, BINARY, VARBINARY, TEXT,
-// BLOB, GEOMETRY and VECTOR columns are not copies: they share memory with
-// the buffer the rows were decoded from, which is [BinlogEvent.RawData]
-// except for a MariaDB compressed rows event. Treat that buffer and these
-// values as read-only. Keeping one value keeps the whole buffer in memory,
-// and for an event inside a [TransactionPayloadEvent] the whole decompressed
-// payload; copy the value with [strings.Clone] or [bytes.Clone] to avoid that.
+// BLOB, GEOMETRY and VECTOR columns, and [JSONBinary] values, are not copies:
+// they share memory with the buffer the rows were decoded from, which is
+// [BinlogEvent.RawData] except for a MariaDB compressed rows event. Treat that
+// buffer and these values as read-only. Keeping one value keeps the whole
+// buffer in memory, and for an event inside a [TransactionPayloadEvent] the
+// whole decompressed payload; copy the value with [strings.Clone] or
+// [bytes.Clone] to avoid that.
 type RowsEvent struct {
 	// 0, 1, 2
 	Version int
@@ -1070,6 +1071,7 @@ type RowsEvent struct {
 	useDecimal               bool
 	useFloatWithTrailingZero bool
 	renderJSONAsMySQLText    bool
+	jsonAsBinary             bool
 	ignoreJSONDecodeErr      bool
 }
 
@@ -1682,6 +1684,8 @@ func (e *RowsEvent) decodeValue(data []byte, tp byte, meta uint16, isPartial boo
 			   In our implementation (go-mysql) for backward compatibility we prefer return empty slice.
 			*/
 			v = []byte{}
+		} else if e.jsonAsBinary {
+			v = JSONBinary(data[meta:n:n])
 		} else {
 			var d []byte
 			d, err = e.decodeJSONBinary(data[meta:n])
@@ -2126,7 +2130,7 @@ func (e *RowsEvent) Dump(w io.Writer) {
 		fmt.Fprintf(w, "--\n")
 		for j, d := range rows {
 			switch dt := d.(type) {
-			case []byte:
+			case []byte, JSONBinary: // %q quotes the text of a JSONBinary
 				fmt.Fprintf(w, "%d:%q\n", j, dt)
 			case JsonDiffs:
 				fmt.Fprintf(w, "%d:%s\n", j, dt)
