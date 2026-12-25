@@ -183,6 +183,12 @@ const (
 	MYSQL_TYPE_TIME2
 )
 
+// Types of MariaDB COMPRESSED columns, seen only in binlog table map events.
+const (
+	MYSQL_TYPE_BLOB_COMPRESSED    = 140
+	MYSQL_TYPE_VARCHAR_COMPRESSED = 141
+)
+
 const MYSQL_TYPE_VECTOR = 0xf2
 
 const (

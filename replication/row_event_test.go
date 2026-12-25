@@ -3,6 +3,7 @@ package replication
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -2958,4 +2960,83 @@ func TestRowsEventMariadbCompressed(t *testing.T) {
 	require.ErrorAs(t, err, &rtErr)
 	require.EqualError(t, err, "parse rows event panic (MariadbWriteRowsCompressedEventV1, table <nil>, table id 0, "+
 		"column count 0, row images decoded 0, row offset 11, data length 10): "+rtErr.Error())
+}
+
+// TestRowsEventMariadbCompressedColumns decodes events that MariaDB 11.4 wrote
+// with binlog_row_metadata=FULL for the table
+//
+//	CREATE TABLE t (v VARCHAR(300) COMPRESSED, b BLOB COMPRESSED,
+//	  s VARCHAR(10) CHARACTER SET utf8mb4, dt DATETIME(6)) CHARSET=latin1
+func TestRowsEventMariadbCompressedColumns(t *testing.T) {
+	fromHex := func(s string) []byte {
+		b, err := hex.DecodeString(s)
+		require.NoError(t, err)
+		return b
+	}
+
+	table := &TableMapEvent{flavor: mysql.MariaDBFlavor, tableIDSize: 6}
+	require.NoError(t, table.Decode(fromHex("2500000000000100047465737400017400048d8c0f12062d01022800060f"+
+		"0305083ffc00090409017601620173026474")))
+	require.Equal(t, []uint16{301, 2, 40, 6}, table.ColumnMeta)
+	require.Equal(t, map[int]uint64{0: 8, 1: 63, 2: 2304}, table.CollationMap())
+
+	for _, tc := range []struct {
+		name string
+		data string
+		rows [][]any
+	}{
+		{
+			"raw deflate, stored as is, empty and NULL",
+			"2500000000000100040f" +
+				"f0080089c84b4c1c1e0000080089c84b4a1a1e000002c3a999b244310501ffff" +
+				"f406000073686f7274000099b2443105000001" +
+				"f3017899b244310501ffff",
+			[][]any{
+				{strings.Repeat("a", 200), []byte(strings.Repeat("b", 200)), "é", "2024-01-02 03:04:05.131071"},
+				{"short", []byte{}, nil, "2024-01-02 03:04:05.000001"},
+				{nil, nil, "x", "2024-01-02 03:04:05.131071"},
+			},
+		},
+		{
+			"column_compression_zlib_wrap=ON",
+			"2500000000000100040f" +
+				"f00e0081c8789c4b4e1e1e00005f964d590e0081c8789c4b49191e0000ae1a4e21017999b24431050f423f",
+			[][]any{
+				{strings.Repeat("c", 200), []byte(strings.Repeat("d", 200)), "y", "2024-01-02 03:04:05.999999"},
+			},
+		},
+		{
+			"2-byte uncompressed length",
+			"2500000000000100040ff00a008a012c4b4c1c05c402000e008a03e84b4a1a05a360140c770000017a99b2443105000002",
+			[][]any{{strings.Repeat("a", 300), []byte(strings.Repeat("b", 1000)), "z", "2024-01-02 03:04:05.000002"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &RowsEvent{
+				Version:     1,
+				tableIDSize: 6,
+				tables:      map[uint64]*TableMapEvent{0x25: table},
+				eventType:   WRITE_ROWS_EVENTv1,
+			}
+			require.NoError(t, e.Decode(fromHex(tc.data)))
+			require.Equal(t, tc.rows, e.Rows)
+		})
+	}
+}
+
+func TestDecodeMariadbCompressedValueError(t *testing.T) {
+	e := &RowsEvent{}
+	for _, tc := range []struct {
+		value []byte
+		err   string
+	}{
+		{[]byte{0x70}, "MariaDB compressed column: unknown compression method 7"},
+		{[]byte{0x80, 0x03}, "MariaDB compressed column: invalid header 0x80 of a 2-byte value"},
+		{[]byte{0x8a, 0x03}, "MariaDB compressed column: invalid header 0x8a of a 2-byte value"},
+		{[]byte{0x89, 0x04, 0x4b, 0x4c, 0x4a, 0x06, 0x00}, "unexpected EOF"}, // "abc", 4 bytes declared
+	} {
+		data := append([]byte{byte(len(tc.value))}, tc.value...)
+		_, _, err := e.decodeValue(data, mysql.MYSQL_TYPE_VARCHAR_COMPRESSED, 100, false, false)
+		require.EqualError(t, err, tc.err)
+	}
 }
