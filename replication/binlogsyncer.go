@@ -138,6 +138,20 @@ type BinlogSyncerConfig struct {
 	//     are unaffected.
 	RenderJSONAsMySQLText bool
 
+	// JSONAsBinary returns a JSON document as [JSONBinary], the bytes that
+	// MySQL stores, instead of text. Unlike text (see RenderJSONAsMySQLText),
+	// they keep the type and the exact value of everything in the document.
+	//
+	// Some values of a JSON column still have another Go type: a SQL NULL is
+	// nil, an empty value (INSERT IGNORE can store one) is an empty []byte,
+	// and a partial update is a [JsonDiffs], whose values are text.
+	// MariaDB stores JSON as text, which is returned as []byte.
+	//
+	// The documents are not decoded, so a corrupted one is not an error. In
+	// JSON columns, RenderJSONAsMySQLText, UseDecimal and
+	// UseFloatWithTrailingZero then apply only to the values of JsonDiffs.
+	JSONAsBinary bool
+
 	// RecvBufferSize sets the size in bytes of the operating system's receive buffer associated with the connection.
 	RecvBufferSize int
 
@@ -300,6 +314,7 @@ func NewBinlogSyncer(cfg BinlogSyncerConfig) *BinlogSyncer {
 	b.parser.SetUseDecimal(b.cfg.UseDecimal)
 	b.parser.SetUseFloatWithTrailingZero(b.cfg.UseFloatWithTrailingZero)
 	b.parser.SetRenderJSONAsMySQLText(b.cfg.RenderJSONAsMySQLText)
+	b.parser.SetJSONAsBinary(b.cfg.JSONAsBinary)
 	b.parser.SetVerifyChecksum(b.cfg.VerifyChecksum)
 	b.parser.SetPayloadDecoderConcurrency(cfg.PayloadDecoderConcurrency)
 	b.parser.SetDeferTransactionPayloadDecoding(cfg.DeferTransactionPayloadDecoding)

@@ -96,6 +96,7 @@ func TestBinlogParserCloneForPayloadDecode(t *testing.T) {
 	outer.SetUseDecimal(true)
 	outer.SetUseFloatWithTrailingZero(true)
 	outer.SetRenderJSONAsMySQLText(true)
+	outer.SetJSONAsBinary(true)
 	outer.SetIgnoreJSONDecodeError(true)
 	outer.SetVerifyChecksum(true) // intentionally not propagated
 	outer.SetPayloadDecoderConcurrency(7)
@@ -111,6 +112,7 @@ func TestBinlogParserCloneForPayloadDecode(t *testing.T) {
 	require.True(t, inner.useDecimal)
 	require.True(t, inner.useFloatWithTrailingZero)
 	require.True(t, inner.renderJSONAsMySQLText)
+	require.True(t, inner.jsonAsBinary)
 	require.True(t, inner.ignoreJSONDecodeErr)
 	require.Equal(t, 7, inner.payloadDecoderConcurrency)
 	require.True(t, inner.deferTransactionPayloadDecoding)

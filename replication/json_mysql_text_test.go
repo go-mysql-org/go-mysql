@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -748,10 +749,22 @@ var temporalParityRows = []string{
 	`JSON_ARRAY(CAST('00:00:00' AS TIME), CAST('0000-00-00 00:00:00' AS DATETIME))`,
 }
 
-// TestJSONTemporalServerParity checks that the MySQL-text rendering of a
-// JSON column read from the binlog matches what the server itself returns
-// for the same row. Skips unless a row-based binlog is reachable.
-func TestJSONTemporalServerParity(t *testing.T) {
+// binaryParityRows are more values for JSONBinary.String, which must match the
+// server's text byte for byte.
+var binaryParityRows = []string{
+	`JSON_OBJECT('b', JSON_ARRAY(NULL, TRUE, FALSE), 'aa', JSON_OBJECT(), 'c', JSON_ARRAY(), '<k>&"', '<v>&')`,
+	`JSON_ARRAY(-32768, 65536, 5000000000, -5000000000, CAST(5 AS UNSIGNED), 18446744073709551615)`,
+	`JSON_ARRAY(1e0, -1.5e-7, 6.02214076e23, CAST(123.45 AS DECIMAL(10,4)), CAST(-0.5 AS DECIMAL(3,2)))`,
+	`JSON_ARRAY(x'', REPEAT(x'FF', 57), REPEAT(x'FF', 58), REPEAT(x'FF', 115), b'101')`,
+	`JSON_ARRAY(CONVERT('ab' USING ucs2))`, // stored as a VAR_STRING
+	`'"\\u0001\\u001f\\u007f\\b\\t\\n\\f\\r\\"\\\\/ \\u00e9\\ud83d\\ude00"'`,
+	`JSON_OBJECT('large', REPEAT('x', 70000), 'n', 70000)`,
+}
+
+// TestJSONServerParity checks that the text of a JSON column read from the
+// binlog matches what the server itself returns for the same row. Skips
+// unless a row-based binlog is reachable.
+func TestJSONServerParity(t *testing.T) {
 	host, port := *test_util.MysqlHost, *test_util.MysqlPort
 	password := os.Getenv("MYSQL_PASSWORD")
 
@@ -776,6 +789,12 @@ func TestJSONTemporalServerParity(t *testing.T) {
 		t.Skipf("need a row-based binlog, got log_bin=%d binlog_format=%s", logBin, format)
 	}
 
+	rows := temporalParityRows
+	// Older servers show some of the other values in a different way.
+	if eq, err := c.CompareServerVersion("8.0.17"); err == nil && eq >= 0 {
+		rows = slices.Concat(rows, binaryParityRows)
+	}
+
 	for _, q := range []string{
 		"CREATE DATABASE IF NOT EXISTS test",
 		"USE test",
@@ -792,17 +811,17 @@ func TestJSONTemporalServerParity(t *testing.T) {
 	pos, err := binlogPosition(c)
 	require.NoError(t, err)
 
-	for i, expr := range temporalParityRows {
+	for i, expr := range rows {
 		_, err = c.Execute(fmt.Sprintf(
 			"INSERT INTO test_json_temporal VALUES (%d, %s)", i, expr))
 		require.NoError(t, err, expr)
 	}
 
 	// What the server itself renders for each row.
-	want := make([]string, len(temporalParityRows))
+	want := make([]string, len(rows))
 	res, err = c.Execute("SELECT id, CAST(c AS CHAR) FROM test_json_temporal ORDER BY id")
 	require.NoError(t, err)
-	require.Equal(t, len(temporalParityRows), res.RowNumber())
+	require.Equal(t, len(rows), res.RowNumber())
 	for i := range res.Values {
 		id, err := res.GetInt(i, 0)
 		require.NoError(t, err)
@@ -812,9 +831,13 @@ func TestJSONTemporalServerParity(t *testing.T) {
 	}
 
 	// What we render from the binlog's JSONB.
-	got := readJSONColumnFromBinlog(t, host, port, password, pos, len(temporalParityRows))
+	got := readJSONColumnFromBinlog(t, host, port, password, pos, len(rows), false)
+	gotBinary := readJSONColumnFromBinlog(t, host, port, password, pos, len(rows), true)
 
-	t.Logf("comparing %d JSON temporal rows against %s", len(temporalParityRows), version)
+	t.Logf("comparing %d JSON rows against %s", len(rows), version)
+	for i, expr := range rows {
+		require.Equal(t, want[i], gotBinary[i], "row %d: %s", i, expr)
+	}
 	for i, expr := range temporalParityRows {
 		// MySQL puts a space after ',' and ':' in its own text form and the
 		// renderer is deliberately compact, so compare with those removed
@@ -845,11 +868,12 @@ func binlogPosition(c *client.Conn) (mysql.Position, error) {
 	return mysql.Position{Name: file, Pos: uint32(offset)}, nil
 }
 
-// readJSONColumnFromBinlog streams from pos and returns the rendered JSON
+// readJSONColumnFromBinlog streams from pos and returns the text of the JSON
 // column of the next wantRows inserts into test_json_temporal, indexed by
-// the row's id.
+// the row's id: from RenderJSONAsMySQLText, or from JSONAsBinary, which wins
+// if both are set.
 func readJSONColumnFromBinlog(
-	t *testing.T, host, port, password string, pos mysql.Position, wantRows int,
+	t *testing.T, host, port, password string, pos mysql.Position, wantRows int, asBinary bool,
 ) []string {
 	t.Helper()
 
@@ -864,6 +888,7 @@ func readJSONColumnFromBinlog(
 		User:                  "root",
 		Password:              password,
 		RenderJSONAsMySQLText: true,
+		JSONAsBinary:          asBinary,
 	})
 	defer syncer.Close()
 
@@ -892,9 +917,13 @@ func readJSONColumnFromBinlog(
 			id, ok := row[0].(int32)
 			require.True(t, ok, "id column is %T", row[0])
 			require.Less(t, int(id), wantRows)
-			s, ok := row[1].(string)
-			require.True(t, ok, "JSON column is %T", row[1])
-			out[id] = s
+			if asBinary {
+				require.IsType(t, JSONBinary{}, row[1])
+				out[id] = row[1].(JSONBinary).String()
+			} else {
+				require.IsType(t, "", row[1])
+				out[id] = row[1].(string)
+			}
 			seen++
 		}
 	}
