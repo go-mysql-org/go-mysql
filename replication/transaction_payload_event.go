@@ -446,9 +446,9 @@ func innerEventBufferSize(n, size int) int {
 }
 
 // parseInnerEvent parses the event at offset in the decompressed payload.
-// Some event decoders panic on malformed data. DecodeEvents runs on the
-// caller's goroutine, outside BinlogSyncer's recover, so a panic in the
-// parser becomes an error here.
+// A decode hook can panic, and so can the parser on malformed data.
+// DecodeEvents runs on the caller's goroutine, outside BinlogSyncer's recover,
+// so a panic in the parser becomes an error here.
 func parseInnerEvent(parser *BinlogParser, data []byte, offset uint64) (event *BinlogEvent, err error) {
 	defer func() {
 		if r := recover(); r != nil {
