@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
+	"github.com/go-mysql-org/go-mysql/schema"
 )
 
 func TestGetShowBinaryLogQuery(t *testing.T) {
@@ -190,6 +192,42 @@ func TestHandleEventGTID(t *testing.T) {
 			err := c.handleEvent(&replication.BinlogEvent{Header: &replication.EventHeader{}, Event: tt.event})
 			require.NoError(t, err)
 			require.Equal(t, []string{tt.expected}, h.gtids)
+		})
+	}
+}
+
+// Rows events name a table as the server stores it, but a DDL statement keeps
+// the letter case it was written with.
+func TestHandleEventDDLClearsTableCache(t *testing.T) {
+	tests := []struct {
+		name            string
+		ignoreTableCase bool
+		query           string
+		cleared         bool
+	}{
+		{name: "same_case", query: "ALTER TABLE users DROP COLUMN email", cleared: true},
+		{name: "other_case_is_another_table", query: "ALTER TABLE Users DROP COLUMN email", cleared: false},
+		{name: "ignore_table_case", ignoreTableCase: true, query: "ALTER TABLE Users DROP COLUMN email", cleared: true},
+		{name: "ignore_database_case", ignoreTableCase: true, query: "ALTER TABLE Test.users DROP COLUMN email", cleared: true},
+		{name: "ignore_case_other_table", ignoreTableCase: true, query: "ALTER TABLE Users2 DROP COLUMN email", cleared: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newQueryEventCanal(&DummyEventHandler{})
+			c.cfg.DiscardNoMetaRowEvent = true
+			c.ignoreTableCase = tt.ignoreTableCase
+			c.tables = map[string]*schema.Table{"test.users": {Schema: "test", Name: "users"}}
+			c.errorTablesGetTime = map[string]time.Time{"test.users": time.Now()}
+
+			require.NoError(t, c.handleEvent(queryEvent(tt.query, 120)))
+			if tt.cleared {
+				require.Empty(t, c.tables)
+				require.Empty(t, c.errorTablesGetTime)
+			} else {
+				require.Contains(t, c.tables, "test.users")
+				require.Contains(t, c.errorTablesGetTime, "test.users")
+			}
 		})
 	}
 }

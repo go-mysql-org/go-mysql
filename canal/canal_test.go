@@ -225,6 +225,13 @@ func (s *canalTestSuite) TestAnalyzeAdvancesSyncedPos() {
 	require.Greater(s.T(), endingPos.Pos, startingPos.Pos)
 }
 
+func (s *canalTestSuite) TestIgnoreTableCase() {
+	r := s.execute("SELECT @@GLOBAL.lower_case_table_names")
+	v, err := r.GetInt(0, 0)
+	require.NoError(s.T(), err)
+	require.Equal(s.T(), v != 0, s.c.ignoreTableCase)
+}
+
 func (s *canalTestSuite) TestCanalFilter() {
 	// included
 	sch, err := s.c.GetTable("test", "canal_test")

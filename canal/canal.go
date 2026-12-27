@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"regexp"
@@ -51,6 +52,10 @@ type Canal struct {
 	includeTableRegex []*regexp.Regexp
 	excludeTableRegex []*regexp.Regexp
 
+	// ignoreTableCase is whether the server ignores the letter case of database
+	// and table names (lower_case_table_names is not 0).
+	ignoreTableCase bool
+
 	delay atomic.Uint32
 
 	ctx    context.Context
@@ -96,6 +101,10 @@ func NewCanal(cfg *Config) (*Canal, error) {
 	}
 
 	if err := c.checkBinlogRowFormat(); err != nil {
+		return nil, errors.Trace(err)
+	}
+
+	if err := c.checkTableCase(); err != nil {
 		return nil, errors.Trace(err)
 	}
 
@@ -401,6 +410,16 @@ func (c *Canal) ClearTableCache(db []byte, table []byte) {
 	if c.cfg.DiscardNoMetaRowEvent {
 		delete(c.errorTablesGetTime, key)
 	}
+	if c.ignoreTableCase {
+		// Rows events name a table as the server stores it, but a DDL statement
+		// keeps the letter case it was written with.
+		maps.DeleteFunc(c.tables, func(k string, _ *schema.Table) bool {
+			return strings.EqualFold(k, key)
+		})
+		maps.DeleteFunc(c.errorTablesGetTime, func(k string, _ time.Time) bool {
+			return strings.EqualFold(k, key)
+		})
+	}
 	c.tableLock.Unlock()
 }
 
@@ -443,6 +462,18 @@ func (c *Canal) checkBinlogRowFormat() error {
 		return errors.Errorf("binlog must ROW format, but %s now", f)
 	}
 
+	return nil
+}
+
+// checkTableCase checks whether the server ignores the letter case of database
+// and table names.
+func (c *Canal) checkTableCase() error {
+	res, err := c.Execute(`SHOW GLOBAL VARIABLES LIKE 'lower_case_table_names'`)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	v, _ := res.GetString(0, 1)
+	c.ignoreTableCase = v != "" && v != "0"
 	return nil
 }
 
