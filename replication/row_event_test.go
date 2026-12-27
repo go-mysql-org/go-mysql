@@ -294,6 +294,44 @@ func TestDecodeDecimal(t *testing.T) {
 	}
 }
 
+func TestDecodeDecimalInvalidDigits(t *testing.T) {
+	for _, tc := range []struct {
+		data                []byte
+		precision, decimals int
+	}{
+		// 4 bytes hold 9 digits, but these hold 1000000000.
+		{[]byte{0xbb, 0x9a, 0xca, 0x00}, 9, 0},
+		{[]byte{0x81, 0x3b, 0x9a, 0xca, 0x00}, 10, 0},
+		{[]byte{0x81, 0x3b, 0x9a, 0xca, 0x00}, 10, 9},
+	} {
+		_, _, err := decodeDecimal(tc.data, tc.precision, tc.decimals, false)
+		require.ErrorContains(t, err, "invalid decimal", "DECIMAL(%d,%d)", tc.precision, tc.decimals)
+	}
+}
+
+// A value that is longer than the event must not read what follows the event
+// in its buffer, such as the checksum.
+func TestDecodeDataValuePastEnd(t *testing.T) {
+	for _, tp := range []byte{mysql.MYSQL_TYPE_BLOB, mysql.MYSQL_TYPE_JSON} {
+		// One row with one column: the NULL bitmap, a length of 3, 3 bytes.
+		row := []byte{0x00, 0x03, 0x00, 0x00, 0x00, JSONB_INT16, 0x01, 0x00}
+		for n := 1; n <= len(row); n++ {
+			e := &RowsEvent{
+				eventType:     WRITE_ROWS_EVENTv2,
+				Table:         &TableMapEvent{ColumnType: []byte{tp}, ColumnMeta: []uint16{4}},
+				ColumnCount:   1,
+				ColumnBitmap1: []byte{0x01},
+			}
+			err := e.DecodeData(0, row[:n])
+			if n < len(row) {
+				require.Error(t, err, "type %d, %d bytes", tp, n)
+			} else {
+				require.NoError(t, err)
+			}
+		}
+	}
+}
+
 func TestLastNull(t *testing.T) {
 	// Table format:
 	// desc funnytable;
