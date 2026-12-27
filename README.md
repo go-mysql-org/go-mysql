@@ -57,6 +57,16 @@ Replication package handles MySQL replication protocol like [python-mysql-replic
 
 You can use it as a MySQL replica to sync binlog from master then do something, like updating cache, etc...
 
+### Limiting queued events
+
+`BinlogSyncerConfig.EventCacheCount` limits the number of events in the
+asynchronous queue (default 10240). Set `EventCacheBytes` to a positive value
+to also limit the sum of the capacities of queued `BinlogEvent.RawData` buffers.
+An event larger than the limit can be queued on its own.
+
+Decoded data, the pending event, packet read-ahead and events already returned
+to the caller are outside this limit. Synchronous handlers bypass the queue.
+
 ### Optional packet read-ahead
 
 `BinlogSyncerConfig.ReadAheadBufferSize` defaults to zero (disabled). A positive

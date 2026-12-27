@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -14,9 +15,10 @@ var (
 
 // BinlogStreamer gets the streaming event.
 type BinlogStreamer struct {
-	ch  chan *BinlogEvent
-	ech chan error
-	err error
+	ch     chan *BinlogEvent
+	ech    chan error
+	err    error
+	budget *eventCacheBudget
 }
 
 // GetEvent gets the binlog event one by one, it will block until Syncer receives any events from MySQL
@@ -28,6 +30,7 @@ func (s *BinlogStreamer) GetEvent(ctx context.Context) (*BinlogEvent, error) {
 
 	select {
 	case c := <-s.ch:
+		s.release(c)
 		return c, nil
 	case s.err = <-s.ech:
 		return nil, s.err
@@ -39,21 +42,11 @@ func (s *BinlogStreamer) GetEvent(ctx context.Context) (*BinlogEvent, error) {
 // GetEventWithStartTime gets the binlog event with starttime, if current binlog event timestamp smaller than specify starttime
 // return nil event
 func (s *BinlogStreamer) GetEventWithStartTime(ctx context.Context, startTime time.Time) (*BinlogEvent, error) {
-	if s.err != nil {
-		return nil, ErrNeedSyncAgain
+	ev, err := s.GetEvent(ctx)
+	if ev == nil || int64(ev.Header.Timestamp) < startTime.Unix() {
+		return nil, err
 	}
-	startUnix := startTime.Unix()
-	select {
-	case c := <-s.ch:
-		if int64(c.Header.Timestamp) >= startUnix {
-			return c, nil
-		}
-		return nil, nil
-	case s.err = <-s.ech:
-		return nil, s.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return ev, nil
 }
 
 // DumpEvents dumps all left events
@@ -62,6 +55,7 @@ func (s *BinlogStreamer) DumpEvents() []*BinlogEvent {
 	events := make([]*BinlogEvent, count)
 	for i := range events {
 		events[i] = <-s.ch
+		s.release(events[i])
 	}
 	return events
 }
@@ -101,11 +95,79 @@ func NewBinlogStreamerWithChanSize(chanSize int) *BinlogStreamer {
 // AddEventToStreamer adds a binlog event to the streamer. You can use it when you want to add an event to the streamer manually.
 // can be used in replication handlers
 func (s *BinlogStreamer) AddEventToStreamer(ev *BinlogEvent) error {
+	return s.addEvent(ev, nil, s.ech)
+}
+
+// The syncer stops on cancellation. Manual producers stop on a stream error.
+func (s *BinlogStreamer) addEvent(ev *BinlogEvent, done <-chan struct{}, errs <-chan error) error {
+	if s.budget != nil {
+		for {
+			wait := s.budget.reserve(ev)
+			if wait == nil {
+				break
+			}
+			select {
+			case <-wait:
+			case <-done:
+				return errors.New("sync is being closed")
+			case err := <-errs:
+				return err
+			}
+		}
+	}
+
 	select {
 	case s.ch <- ev:
 		return nil
-	case err := <-s.ech:
+	case <-done:
+		s.release(ev)
+		return errors.New("sync is being closed")
+	case err := <-errs:
+		s.release(ev)
 		return err
+	}
+}
+
+type eventCacheBudget struct {
+	mu          sync.Mutex
+	used, limit int
+	space       chan struct{}
+}
+
+func (b *eventCacheBudget) charge(ev *BinlogEvent) int {
+	if ev == nil {
+		return 0
+	}
+	return min(cap(ev.RawData), b.limit)
+}
+
+// reserve charges the buffer or returns a channel to wait on before retrying.
+// An oversized event takes the entire budget so it can still be delivered.
+func (b *eventCacheBudget) reserve(ev *BinlogEvent) <-chan struct{} {
+	charge := b.charge(ev)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if charge <= b.limit-b.used {
+		b.used += charge
+		return nil
+	}
+	if b.space == nil {
+		b.space = make(chan struct{})
+	}
+	return b.space
+}
+
+func (s *BinlogStreamer) release(ev *BinlogEvent) {
+	b := s.budget
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.used -= b.charge(ev)
+	if b.space != nil {
+		close(b.space)
+		b.space = nil
 	}
 }
 
