@@ -6,8 +6,10 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-mysql-org/go-mysql/packet"
 	"github.com/go-mysql-org/go-mysql/test_util"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -46,42 +48,52 @@ func (s *poolTestSuite) TestPool_Close() {
 	require.Error(s.T(), err)
 }
 
-func (s *poolTestSuite) TestPool_CloseWhenExhausted() {
-	addr := fmt.Sprintf("%s:%s", *test_util.MysqlHost, s.port)
-	pool, err := NewPoolWithOptions(addr, *testUser, *testPassword, "",
-		WithPoolLimits(0, 1, 0),
-	)
-	require.NoError(s.T(), err)
+// A test of its own, not part of poolTestSuite: synctest needs everything inside
+// its bubble, so the pool gets fake connections instead of a server.
+func TestPool_CloseWhenExhausted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := &Pool{
+			maxAlive:        1,
+			readyConnection: make(chan Connection),
+			connect: func() (*Conn, error) {
+				conn, _ := net.Pipe()
+				return &Conn{Conn: packet.NewConn(conn)}, nil
+			},
+		}
+		pool.ctx, pool.cancel = context.WithCancel(context.Background())
+		pool.wg.Add(1)
+		go pool.newConnectionProducer()
 
-	// take the only connection, so the pool is at maxAlive
-	conn, err := pool.GetConn(context.Background())
-	require.NoError(s.T(), err)
-	defer pool.PutConn(conn)
+		// take the only connection, so the pool is at maxAlive
+		conn, err := pool.GetConn(context.Background())
+		require.NoError(t, err)
+		defer pool.PutConn(conn)
 
-	waiting := make(chan error, 1)
-	go func() {
-		_, err := pool.GetConn(context.Background())
-		waiting <- err
-	}()
-	time.Sleep(100 * time.Millisecond) // let GetConn start waiting
+		waiting := make(chan error, 1)
+		go func() {
+			_, err := pool.GetConn(context.Background())
+			waiting <- err
+		}()
+		synctest.Wait() // GetConn is now waiting
 
-	closed := make(chan struct{})
-	go func() {
-		pool.Close()
-		close(closed)
-	}()
+		closed := make(chan struct{})
+		go func() {
+			pool.Close()
+			close(closed)
+		}()
 
-	select {
-	case <-closed:
-	case <-time.After(time.Second):
-		s.FailNow("Close did not return")
-	}
-	select {
-	case err := <-waiting:
-		require.ErrorContains(s.T(), err, "pool closed")
-	case <-time.After(time.Second):
-		s.FailNow("GetConn did not return")
-	}
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			t.Fatal("Close did not return")
+		}
+		select {
+		case err := <-waiting:
+			require.ErrorContains(t, err, "pool closed")
+		case <-time.After(time.Second):
+			t.Fatal("GetConn did not return")
+		}
+	})
 }
 
 func (s *poolTestSuite) TestPool_WrongPassword() {
