@@ -2850,10 +2850,23 @@ func TestDecodeMariadbCompressedValueError(t *testing.T) {
 		{[]byte{0x70}, "MariaDB compressed column: unknown compression method 7"},
 		{[]byte{0x80, 0x03}, "MariaDB compressed column: invalid header 0x80 of a 2-byte value"},
 		{[]byte{0x8a, 0x03}, "MariaDB compressed column: invalid header 0x8a of a 2-byte value"},
-		{[]byte{0x89, 0x04, 0x4b, 0x4c, 0x4a, 0x06, 0x00}, "unexpected EOF"}, // "abc", 4 bytes declared
+		{[]byte{0x8d, 0, 0, 0, 0, 3}, "MariaDB compressed column: invalid header 0x8d of a 6-byte value"},
+		// "abc" as raw deflate, with a declared length of 4 and then 2
+		{[]byte{0x89, 0x04, 0x4b, 0x4c, 0x4a, 0x06, 0x00}, "MariaDB compressed column: declared length 4 does not match the data"},
+		{[]byte{0x89, 0x02, 0x4b, 0x4c, 0x4a, 0x06, 0x00}, "MariaDB compressed column: declared length 2 does not match the data"},
+		{[]byte{0x89, 0x03, 0x4b}, "MariaDB compressed column: unexpected EOF"},
+		{[]byte{0x81, 0x03, 0x00, 0x00}, "MariaDB compressed column: zlib: invalid header"},
+		{[]byte{0x89, 0x65, 0x4b}, "MariaDB compressed column: declared length 101 exceeds the field length 100"},
 	} {
 		data := append([]byte{byte(len(tc.value))}, tc.value...)
 		_, _, err := e.decodeValue(data, mysql.MYSQL_TYPE_VARCHAR_COMPRESSED, 100, false, false)
 		require.EqualError(t, err, tc.err)
 	}
+
+	// A TINYBLOB holds at most 255 bytes.
+	_, _, err := e.decodeValue([]byte{3, 0x8a, 0x01, 0x00}, mysql.MYSQL_TYPE_BLOB_COMPRESSED, 1, false, false)
+	require.EqualError(t, err, "MariaDB compressed column: declared length 256 exceeds the field length 255")
+
+	_, _, err = e.decodeValue(nil, mysql.MYSQL_TYPE_BLOB_COMPRESSED, 5, false, false)
+	require.EqualError(t, err, "invalid blob packlen = 5")
 }

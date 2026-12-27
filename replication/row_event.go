@@ -2,8 +2,6 @@ package replication
 
 import (
 	"bytes"
-	"compress/flate"
-	"compress/zlib"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -11,11 +9,14 @@ import (
 	"math/bits"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/klauspost/compress/flate"
 	"github.com/pingcap/errors"
 	"github.com/shopspring/decimal"
 
+	"github.com/go-mysql-org/go-mysql/compress"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/utils"
 )
@@ -1624,13 +1625,14 @@ func (e *RowsEvent) decodeValue(data []byte, tp byte, meta uint16, isPartial boo
 		var s string
 		s, n = decodeString(data, int(meta))
 		var b []byte
-		b, err = decompressMariadbColumn(utils.StringToByteSlice(s))
+		b, err = uncompressMariadbColumn(utils.StringToByteSlice(s), uint64(meta))
 		v = utils.ByteSliceToString(b)
 	case mysql.MYSQL_TYPE_BLOB_COMPRESSED:
 		var b []byte
 		b, n, err = decodeBlob(data, meta)
 		if err == nil {
-			v, err = decompressMariadbColumn(b)
+			// meta is the size of the length prefix, which limits the value.
+			v, err = uncompressMariadbColumn(b, 1<<(8*meta)-1)
 		}
 	case mysql.MYSQL_TYPE_JSON:
 		// Refer: https://github.com/shyiko/mysql-binlog-connector-java/blob/master/src/main/java/com/github/shyiko/mysql/binlog/event/deserialization/AbstractRowsEventDataDeserializer.java#L404
@@ -1698,22 +1700,31 @@ func decodeString(data []byte, length int) (v string, n int) {
 	return v, n
 }
 
-// decompressMariadbColumn returns the value of a MariaDB COMPRESSED column as
-// stored in a rows event. An empty value takes no bytes. Otherwise bits 4-7 of
-// the first byte are the compression method: 0 means the value follows as is, 8
-// means zlib. For zlib, bits 0-2 are the number of bytes of the big-endian
+var mariadbFlateReaderPool = sync.Pool{
+	New: func() any { return flate.NewReader(nil) },
+}
+
+// uncompressMariadbColumn returns the value of a MariaDB COMPRESSED column as
+// stored in a rows event, for a column of at most fieldLen bytes. An empty value
+// takes no bytes. Otherwise bits 4-7 of the first byte are the compression
+// method. For zlib, bits 0-2 are the number of bytes of the big-endian
 // uncompressed length that follows, and bit 3 is set when the compressed data
 // has no zlib wrapper, the server default.
-// See Field_longstr::compress in MariaDB's sql/field.cc.
-func decompressMariadbColumn(data []byte) ([]byte, error) {
+//
+// See Field_longstr::uncompress and uncompress_zlib in MariaDB, and its column
+// compression documentation:
+// https://github.com/MariaDB/server/blob/mariadb-11.4.14/sql/field.cc#L8634-L8667
+// https://github.com/MariaDB/server/blob/mariadb-11.4.14/sql/field_comp.cc#L81-L133
+// https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/optimization-and-tuning-compression/storage-engine-independent-column-compression
+func uncompressMariadbColumn(data []byte, fieldLen uint64) ([]byte, error) {
 	if len(data) == 0 {
 		return data, nil
 	}
 
 	switch method := data[0] >> 4; method {
-	case 0:
+	case mysql.MARIADB_COMPRESSED_AS_IS:
 		return data[1:], nil
-	case 8:
+	case mysql.MARIADB_COMPRESSED_ZLIB:
 	default:
 		return nil, errors.Errorf("MariaDB compressed column: unknown compression method %d", method)
 	}
@@ -1723,26 +1734,33 @@ func decompressMariadbColumn(data []byte) ([]byte, error) {
 		return nil, errors.Errorf("MariaDB compressed column: invalid header %#02x of a %d-byte value", data[0], len(data))
 	}
 	size := mysql.BFixedLengthInt(data[1 : 1+lenSize])
+	if size > fieldLen {
+		return nil, errors.Errorf("MariaDB compressed column: declared length %d exceeds the field length %d", size, fieldLen)
+	}
 
 	var r io.ReadCloser
-	if src := bytes.NewReader(data[1+lenSize:]); data[0]&0x08 != 0 {
-		r = flate.NewReader(src)
-	} else {
-		var err error
-		if r, err = zlib.NewReader(src); err != nil {
-			return nil, err
-		}
+	var err error
+	src := bytes.NewReader(data[1+lenSize:])
+	if data[0]&0x08 != 0 { // raw deflate
+		r = mariadbFlateReaderPool.Get().(io.ReadCloser)
+		defer mariadbFlateReaderPool.Put(r)
+		err = r.(flate.Resetter).Reset(src, nil)
+	} else if r, err = compress.GetPooledZlibReader(src); err == nil {
+		defer r.Close() // returns it to the pool
 	}
-	defer r.Close()
+	if err != nil {
+		return nil, errors.Annotate(err, "MariaDB compressed column")
+	}
 
 	// ReadAll grows the buffer with the data that really decompresses, so a
-	// wrong length does not make it allocate that much up front.
-	v, err := io.ReadAll(io.LimitReader(r, int64(size)))
+	// wrong length does not make it allocate that much up front. Asking for one
+	// byte more than declared catches a longer stream and reads to its end.
+	v, err := io.ReadAll(io.LimitReader(r, int64(size)+1))
 	if err != nil {
-		return nil, err
+		return nil, errors.Annotate(err, "MariaDB compressed column")
 	}
 	if uint64(len(v)) != size {
-		return nil, io.ErrUnexpectedEOF
+		return nil, errors.Errorf("MariaDB compressed column: declared length %d does not match the data", size)
 	}
 	return v, nil
 }
