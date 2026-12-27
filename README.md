@@ -442,6 +442,7 @@ golang's [ParseDuration](https://pkg.go.dev/time#ParseDuration) format.
 
 Enable TLS between client and server. Valid values are `true`,`false`,`skip-verify` or `custom`. When using `custom`,
 the connection will use the TLS configuration set by `SetCustomTLSConfig` matching the host.
+If there is none, connecting returns an error.
 
 | Type      | Default   | Example                                     |
 | --------- | --------- | ------------------------------------------- |
