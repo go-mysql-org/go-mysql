@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/stretchr/testify/require"
@@ -64,6 +65,25 @@ func (s *testDriverSuite) TestStmt() {
 
 	err = stmt.Close()
 	require.NoError(s.T(), err)
+}
+
+func (s *testDriverSuite) TestStmtTime() {
+	zone := time.FixedZone("", 2*60*60)
+
+	var got string
+	err := s.db.Get(&got, "SELECT CAST(? AS DATETIME(6))",
+		time.Date(2026, 1, 2, 15, 4, 5, 123456000, zone))
+	require.NoError(s.T(), err)
+	require.Equal(s.T(), "2026-01-02 15:04:05.123456", got)
+
+	err = s.db.Get(&got, "SELECT ?", time.Time{})
+	require.NoError(s.T(), err)
+	require.Equal(s.T(), "0000-00-00", got)
+
+	for _, year := range []int{-1, 10000} {
+		err = s.db.Get(&got, "SELECT ?", time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC))
+		require.ErrorContains(s.T(), err, fmt.Sprintf("year %d out of range", year))
+	}
 }
 
 func (s *testDriverSuite) TestTransaction() {
