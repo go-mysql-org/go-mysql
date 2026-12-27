@@ -179,3 +179,50 @@ func TestReadResultRowsStreamingTruncatedBinaryRow(t *testing.T) {
 	})
 	require.ErrorIs(t, err, mysql.ErrMalformPacket)
 }
+
+// Under CLIENT_DEPRECATE_EOF the OK packet that ends the rows is the only one
+// that carries the warning count of a result set.
+func TestReadResultRowsDeprecateEOFWarnings(t *testing.T) {
+	// 0xFE, affected rows, insert id, status, 3 warnings
+	okPayload := []byte{mysql.EOF_HEADER, 0, 0, 0x02, 0x00, 0x03, 0x00}
+
+	for _, streaming := range []bool{false, true} {
+		c := serveBinaryRows(t, validBinaryRow, okPayload)
+		c.capability |= mysql.CLIENT_DEPRECATE_EOF
+		result := mysql.NewResultReserveResultset(1)
+		result.Fields = binaryRowFields
+
+		if streaming {
+			require.NoError(t, c.readResultRowsStreaming(result, true, func([]mysql.FieldValue) error {
+				return nil
+			}))
+		} else {
+			require.NoError(t, c.readResultRows(result, true))
+		}
+
+		require.Equal(t, uint16(3), result.Warnings, "streaming=%v", streaming)
+		require.Equal(t, mysql.SERVER_STATUS_AUTOCOMMIT, result.Status)
+	}
+}
+
+// A server that sends a 5 byte EOF packet despite CLIENT_DEPRECATE_EOF must not
+// make the client panic.
+func TestReadResultRowsDeprecateEOFShortTerminator(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		c := serveBinaryRows(t, validBinaryRow, []byte{mysql.EOF_HEADER, 0, 0, 0x02, 0x00})
+		c.capability |= mysql.CLIENT_DEPRECATE_EOF
+		result := mysql.NewResultReserveResultset(1)
+		result.Fields = binaryRowFields
+
+		if streaming {
+			require.NoError(t, c.readResultRowsStreaming(result, true, func([]mysql.FieldValue) error {
+				return nil
+			}))
+		} else {
+			require.NoError(t, c.readResultRows(result, true))
+		}
+
+		require.Zero(t, result.Warnings)
+		require.Equal(t, mysql.SERVER_STATUS_AUTOCOMMIT, result.Status)
+	}
+}

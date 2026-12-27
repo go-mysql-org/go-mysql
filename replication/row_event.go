@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -994,7 +995,7 @@ const RowsEventStmtEndFlag = 0x01
 //   - mysql.MYSQL_TYPE_VARCHAR: string
 //   - mysql.MYSQL_TYPE_VAR_STRING: string
 //   - mysql.MYSQL_TYPE_STRING: string
-//   - mysql.MYSQL_TYPE_JSON: string / []byte / replication.JsonDiffs
+//   - mysql.MYSQL_TYPE_JSON: string / replication.JSONBinary / []byte / replication.JsonDiffs
 //   - mysql.MYSQL_TYPE_GEOMETRY: []byte
 //   - mysql.MYSQL_TYPE_VECTOR: []byte
 //
@@ -1007,12 +1008,13 @@ const RowsEventStmtEndFlag = 0x01
 // signed maximum of its column type comes back as a negative number.
 //
 // The string and []byte values of CHAR, VARCHAR, BINARY, VARBINARY, TEXT,
-// BLOB, GEOMETRY and VECTOR columns are not copies: they share memory with
-// the buffer the rows were decoded from, which is [BinlogEvent.RawData]
-// except for a MariaDB compressed rows event. Treat that buffer and these
-// values as read-only. Keeping one value keeps the whole buffer in memory,
-// and for an event inside a [TransactionPayloadEvent] the whole decompressed
-// payload; copy the value with [strings.Clone] or [bytes.Clone] to avoid that.
+// BLOB, GEOMETRY and VECTOR columns, and [JSONBinary] values, are not copies:
+// they share memory with the buffer the rows were decoded from, which is
+// [BinlogEvent.RawData] except for a MariaDB compressed rows event. Treat that
+// buffer and these values as read-only. Keeping one value keeps the whole
+// buffer in memory, and for an event inside a [TransactionPayloadEvent] the
+// whole decompressed payload; copy the value with [strings.Clone] or
+// [bytes.Clone] to avoid that.
 type RowsEvent struct {
 	// 0, 1, 2
 	Version int
@@ -1069,6 +1071,7 @@ type RowsEvent struct {
 	useDecimal               bool
 	useFloatWithTrailingZero bool
 	renderJSONAsMySQLText    bool
+	jsonAsBinary             bool
 	ignoreJSONDecodeErr      bool
 }
 
@@ -1139,8 +1142,17 @@ const (
 	EnumBinlogRowValueOptionsPartialJsonUpdates = EnumBinlogRowValueOptions(iota + 1)
 )
 
+// errRowsEventTruncated returns the error for a rows event whose header ends
+// inside the named field, or whose field is longer than the rest of the event.
+func errRowsEventTruncated(field string) error {
+	return fmt.Errorf("RowsEvent: truncated %s: %w", field, io.ErrUnexpectedEOF)
+}
+
 func (e *RowsEvent) DecodeHeader(data []byte) (int, error) {
 	pos := 0
+	if len(data) < e.tableIDSize+2 {
+		return 0, errRowsEventTruncated("table id and flags")
+	}
 	e.TableID = mysql.FixedLengthInt(data[0:e.tableIDSize])
 	pos += e.tableIDSize
 
@@ -1148,31 +1160,51 @@ func (e *RowsEvent) DecodeHeader(data []byte) (int, error) {
 	pos += 2
 
 	if e.Version == 2 {
-		dataLen := binary.LittleEndian.Uint16(data[pos:])
+		if len(data) < pos+2 {
+			return 0, errRowsEventTruncated("extra data length")
+		}
+		// The length counts its own 2 bytes.
+		dataLen := int(binary.LittleEndian.Uint16(data[pos:]))
 		pos += 2
+		if dataLen < 2 {
+			return 0, errors.Errorf("RowsEvent: invalid extra data length %d", dataLen)
+		}
+		if len(data) < pos+dataLen-2 {
+			return 0, errRowsEventTruncated("extra data")
+		}
 		if dataLen > 2 {
-			err := e.decodeExtraData(data[pos:])
+			err := e.decodeExtraData(data[pos : pos+dataLen-2])
 			if err != nil {
 				return 0, err
 			}
 		}
-		pos += int(dataLen - 2)
+		pos += dataLen - 2
 	}
 
 	var n int
-	e.ColumnCount, _, n = mysql.LengthEncodedInt(data[pos:])
+	var ok bool
+	e.ColumnCount, n, ok = readLengthEncodedInt(data[pos:])
+	if !ok {
+		return 0, errRowsEventTruncated("column count")
+	}
 	pos += n
 
-	bitCount := bitmapByteSize(int(e.ColumnCount))
+	// Compare and divide in uint64: a large column count overflows int.
+	if e.ColumnCount > uint64(len(data)-pos)*8 {
+		return 0, errRowsEventTruncated("column bitmap")
+	}
+	bitCount := int((e.ColumnCount + 7) / 8)
 	e.ColumnBitmap1 = data[pos : pos+bitCount]
 	pos += bitCount
 
 	if e.needBitmap2 {
+		if len(data)-pos < bitCount {
+			return 0, errRowsEventTruncated("after image column bitmap")
+		}
 		e.ColumnBitmap2 = data[pos : pos+bitCount]
 		pos += bitCount
 	}
 
-	var ok bool
 	e.Table, ok = e.tables[e.TableID]
 	if !ok {
 		if len(e.tables) > 0 {
@@ -1183,24 +1215,37 @@ func (e *RowsEvent) DecodeHeader(data []byte) (int, error) {
 	return pos, nil
 }
 
-func (e *RowsEvent) decodeExtraData(data []byte) (err2 error) {
-	pos := 0
-	extraDataType := data[pos]
-	pos++
-	switch extraDataType {
+// decodeExtraData decodes the extra data of a version 2 rows event, without
+// its length: a type code and the info of that type. data is not empty.
+func (e *RowsEvent) decodeExtraData(data []byte) error {
+	switch data[0] {
 	case ENUM_EXTRA_ROW_INFO_TYPECODE_NDB:
-		ndbLength := int(data[pos])
-		pos++
-		e.NdbFormat = data[pos]
-		pos++
-		e.NdbData = data[pos : pos+ndbLength-2]
+		// A length that counts itself and the format byte, the format, and
+		// the NDB data.
+		if len(data) < 2 {
+			return errRowsEventTruncated("NDB extra row info")
+		}
+		ndbLength := int(data[1])
+		if ndbLength < 2 {
+			return errors.Errorf("RowsEvent: invalid NDB extra row info length %d", ndbLength)
+		}
+		if len(data) < 1+ndbLength {
+			return errRowsEventTruncated("NDB extra row info")
+		}
+		e.NdbFormat = data[2]
+		e.NdbData = data[3 : 1+ndbLength]
 	case ENUM_EXTRA_ROW_INFO_TYPECODE_PARTITION:
 		if e.eventType == UPDATE_ROWS_EVENTv1 || e.eventType == UPDATE_ROWS_EVENTv2 || e.eventType == PARTIAL_UPDATE_ROWS_EVENT {
-			e.PartitionId = binary.LittleEndian.Uint16(data[pos:])
-			pos += 2
-			e.SourcePartitionId = binary.LittleEndian.Uint16(data[pos:])
+			if len(data) < 5 {
+				return errRowsEventTruncated("partition ids")
+			}
+			e.PartitionId = binary.LittleEndian.Uint16(data[1:])
+			e.SourcePartitionId = binary.LittleEndian.Uint16(data[3:])
 		} else {
-			e.PartitionId = binary.LittleEndian.Uint16(data[pos:])
+			if len(data) < 3 {
+				return errRowsEventTruncated("partition id")
+			}
+			e.PartitionId = binary.LittleEndian.Uint16(data[1:])
 		}
 	}
 	return nil
@@ -1221,6 +1266,9 @@ func (e *RowsEvent) DecodeData(pos int, data []byte) (err2 error) {
 		}
 		pos = 0
 	}
+	// Without spare capacity, a length in the data that is too long cannot
+	// read what follows the event in its buffer.
+	data = slices.Clip(data)
 
 	// Rows_log_event::print_verbose()
 
@@ -1636,6 +1684,8 @@ func (e *RowsEvent) decodeValue(data []byte, tp byte, meta uint16, isPartial boo
 			   In our implementation (go-mysql) for backward compatibility we prefer return empty slice.
 			*/
 			v = []byte{}
+		} else if e.jsonAsBinary {
+			v = JSONBinary(data[meta:n:n])
 		} else {
 			var d []byte
 			d, err = e.decodeJSONBinary(data[meta:n])
@@ -1696,6 +1746,10 @@ func decodeDecimalDecompressValue(compIndx int, data []byte, mask uint8) (size i
 	return size, value
 }
 
+// maxDecimalGroup is the largest value of the 4 bytes that hold
+// digitsPerInteger digits.
+const maxDecimalGroup = 999999999
+
 var zeros = [digitsPerInteger]byte{48, 48, 48, 48, 48, 48, 48, 48, 48}
 
 func decodeDecimal(data []byte, precision int, decimals int, useDecimal bool) (any, int, error) {
@@ -1740,6 +1794,9 @@ func decodeDecimal(data []byte, precision int, decimals int, useDecimal bool) (a
 
 	for range uncompIntegral {
 		value = binary.BigEndian.Uint32(data[pos:]) ^ mask
+		if value > maxDecimalGroup {
+			return nil, 0, errors.New("invalid decimal: 4 bytes with more than 9 digits")
+		}
 		pos += 4
 		if zeroLeading {
 			if value != 0 {
@@ -1762,6 +1819,9 @@ func decodeDecimal(data []byte, precision int, decimals int, useDecimal bool) (a
 
 		for range uncompFractional {
 			value = binary.BigEndian.Uint32(data[pos:]) ^ mask
+			if value > maxDecimalGroup {
+				return nil, 0, errors.New("invalid decimal: 4 bytes with more than 9 digits")
+			}
 			pos += 4
 			toWrite := strconv.FormatUint(uint64(value), 10)
 			res.Write(zeros[:digitsPerInteger-len(toWrite)])
@@ -2070,7 +2130,7 @@ func (e *RowsEvent) Dump(w io.Writer) {
 		fmt.Fprintf(w, "--\n")
 		for j, d := range rows {
 			switch dt := d.(type) {
-			case []byte:
+			case []byte, JSONBinary: // %q quotes the text of a JSONBinary
 				fmt.Fprintf(w, "%d:%q\n", j, dt)
 			case JsonDiffs:
 				fmt.Fprintf(w, "%d:%s\n", j, dt)

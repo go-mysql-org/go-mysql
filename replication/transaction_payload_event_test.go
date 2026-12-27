@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"math"
 	"runtime"
 	"slices"
 	"testing"
@@ -96,6 +97,7 @@ func TestBinlogParserCloneForPayloadDecode(t *testing.T) {
 	outer.SetUseDecimal(true)
 	outer.SetUseFloatWithTrailingZero(true)
 	outer.SetRenderJSONAsMySQLText(true)
+	outer.SetJSONAsBinary(true)
 	outer.SetIgnoreJSONDecodeError(true)
 	outer.SetVerifyChecksum(true) // intentionally not propagated
 	outer.SetPayloadDecoderConcurrency(7)
@@ -111,6 +113,7 @@ func TestBinlogParserCloneForPayloadDecode(t *testing.T) {
 	require.True(t, inner.useDecimal)
 	require.True(t, inner.useFloatWithTrailingZero)
 	require.True(t, inner.renderJSONAsMySQLText)
+	require.True(t, inner.jsonAsBinary)
 	require.True(t, inner.ignoreJSONDecodeErr)
 	require.Equal(t, 7, inner.payloadDecoderConcurrency)
 	require.True(t, inner.deferTransactionPayloadDecoding)
@@ -218,6 +221,30 @@ func TestTransactionPayloadEventDecodeInvalidPayload(t *testing.T) {
 	e.CompressionType = ZSTD
 	e.Payload = []byte("not a zstd frame")
 	require.Error(t, e.decodePayload())
+}
+
+// TestTransactionPayloadEventDecodeEventTooLong checks that an event that is
+// longer than the rest of the payload gives an error, also when the end of the
+// event does not fit into 32 bits.
+func TestTransactionPayloadEventDecodeEventTooLong(t *testing.T) {
+	first := append(eventHeader(IGNORABLE_EVENT, 27), make([]byte, 8)...)
+	for _, tc := range []struct {
+		name string
+		size uint32
+	}{
+		{"one byte too long", EventHeaderSize + 1},
+		{"2 GiB", 1 << 31},
+		{"end wraps to 0", math.MaxUint32 - 27 + 1},
+		{"end wraps to 10", math.MaxUint32 - 27 + 11},
+		{"largest", math.MaxUint32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := slices.Concat(first, eventHeader(IGNORABLE_EVENT, tc.size))
+			raw := rawPayloadEvent(5000, ZSTD, uint64(len(payload)), singleSegmentFrame(t, payload))
+			_, err := payloadParser(false).Parse(raw)
+			require.ErrorContains(t, err, "exceeds payload length")
+		})
+	}
 }
 
 // TestPayloadDecoderPoolInvalidConcurrency verifies the explicit decoder
