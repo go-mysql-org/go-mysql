@@ -196,8 +196,8 @@ func TestHandleEventGTID(t *testing.T) {
 	}
 }
 
-// Rows events name a table as the server stores it, but a DDL statement keeps
-// the letter case it was written with.
+// A DDL statement keeps the letter case it was written with, which can be another
+// one than in the rows events.
 func TestHandleEventDDLClearsTableCache(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -205,11 +205,12 @@ func TestHandleEventDDLClearsTableCache(t *testing.T) {
 		query           string
 		cleared         bool
 	}{
-		{name: "same_case", query: "ALTER TABLE users DROP COLUMN email", cleared: true},
-		{name: "other_case_is_another_table", query: "ALTER TABLE Users DROP COLUMN email", cleared: false},
-		{name: "ignore_table_case", ignoreTableCase: true, query: "ALTER TABLE Users DROP COLUMN email", cleared: true},
-		{name: "ignore_database_case", ignoreTableCase: true, query: "ALTER TABLE Test.users DROP COLUMN email", cleared: true},
-		{name: "ignore_case_other_table", ignoreTableCase: true, query: "ALTER TABLE Users2 DROP COLUMN email", cleared: false},
+		{name: "same_case", query: "ALTER TABLE cities DROP COLUMN email", cleared: true},
+		{name: "other_case_is_another_table", query: "ALTER TABLE Cities DROP COLUMN email", cleared: false},
+		{name: "ignore_table_case", ignoreTableCase: true, query: "ALTER TABLE Cities DROP COLUMN email", cleared: true},
+		{name: "ignore_database_case", ignoreTableCase: true, query: "ALTER TABLE Test.cities DROP COLUMN email", cleared: true},
+		{name: "ignore_case_not_ascii", ignoreTableCase: true, query: "ALTER TABLE CİTİES DROP COLUMN email", cleared: true},
+		{name: "ignore_case_other_table", ignoreTableCase: true, query: "ALTER TABLE Cities2 DROP COLUMN email", cleared: false},
 	}
 
 	for _, tt := range tests {
@@ -217,16 +218,16 @@ func TestHandleEventDDLClearsTableCache(t *testing.T) {
 			c := newQueryEventCanal(&DummyEventHandler{})
 			c.cfg.DiscardNoMetaRowEvent = true
 			c.ignoreTableCase = tt.ignoreTableCase
-			c.tables = map[string]*schema.Table{"test.users": {Schema: "test", Name: "users"}}
-			c.errorTablesGetTime = map[string]time.Time{"test.users": time.Now()}
+			c.tables = map[string]*schema.Table{"test.cities": {Schema: "test", Name: "cities"}}
+			c.errorTablesGetTime = map[string]time.Time{"test.cities": time.Now()}
 
 			require.NoError(t, c.handleEvent(queryEvent(tt.query, 120)))
 			if tt.cleared {
 				require.Empty(t, c.tables)
 				require.Empty(t, c.errorTablesGetTime)
 			} else {
-				require.Contains(t, c.tables, "test.users")
-				require.Contains(t, c.errorTablesGetTime, "test.users")
+				require.Contains(t, c.tables, "test.cities")
+				require.Contains(t, c.errorTablesGetTime, "test.cities")
 			}
 		})
 	}

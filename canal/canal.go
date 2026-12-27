@@ -411,13 +411,15 @@ func (c *Canal) ClearTableCache(db []byte, table []byte) {
 		delete(c.errorTablesGetTime, key)
 	}
 	if c.ignoreTableCase {
-		// Rows events name a table as the server stores it, but a DDL statement
-		// keeps the letter case it was written with.
+		// A DDL statement keeps the letter case it was written with, which can be
+		// another one than in the rows events. Compare the names in lowercase,
+		// like the server does.
+		key = strings.ToLower(key)
 		maps.DeleteFunc(c.tables, func(k string, _ *schema.Table) bool {
-			return strings.EqualFold(k, key)
+			return strings.ToLower(k) == key
 		})
 		maps.DeleteFunc(c.errorTablesGetTime, func(k string, _ time.Time) bool {
-			return strings.EqualFold(k, key)
+			return strings.ToLower(k) == key
 		})
 	}
 	c.tableLock.Unlock()
@@ -470,7 +472,12 @@ func (c *Canal) checkBinlogRowFormat() error {
 func (c *Canal) checkTableCase() error {
 	res, err := c.Execute(`SHOW GLOBAL VARIABLES LIKE 'lower_case_table_names'`)
 	if err != nil {
-		return errors.Trace(err)
+		if _, ok := errors.Cause(err).(*mysql.MyError); !ok {
+			return errors.Trace(err)
+		}
+		c.cfg.Logger.Warn("failed to read lower_case_table_names, assuming that table names are case-sensitive",
+			slog.String("error", err.Error()))
+		return nil
 	}
 	v, _ := res.GetString(0, 1)
 	c.ignoreTableCase = v != "" && v != "0"
