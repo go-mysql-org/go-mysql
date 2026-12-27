@@ -53,6 +53,33 @@ func (s *testDriverSuite) TestConn() {
 	require.NoError(s.T(), err)
 }
 
+func (s *testDriverSuite) TestColumnTypeLength() {
+	ctx := s.T().Context()
+	conn, err := s.db.Connx(ctx)
+	require.NoError(s.T(), err)
+	defer conn.Close()
+
+	_, err = conn.ExecContext(ctx, "CREATE TEMPORARY TABLE column_lengths (v VARCHAR(12) CHARACTER SET utf8mb4, b VARBINARY(10), i INT)")
+	require.NoError(s.T(), err)
+	defer func() { _, _ = conn.ExecContext(ctx, "DROP TEMPORARY TABLE column_lengths") }()
+
+	rows, err := conn.QueryContext(ctx, "SELECT v, b, i FROM column_lengths LIMIT 0")
+	require.NoError(s.T(), err)
+	defer rows.Close()
+	cols, err := rows.ColumnTypes()
+	require.NoError(s.T(), err)
+	require.Len(s.T(), cols, 3)
+
+	length, ok := cols[0].Length()
+	require.True(s.T(), ok)
+	require.EqualValues(s.T(), 12, length)
+	length, ok = cols[1].Length()
+	require.True(s.T(), ok)
+	require.EqualValues(s.T(), 10, length)
+	_, ok = cols[2].Length()
+	require.False(s.T(), ok)
+}
+
 func (s *testDriverSuite) TestStmt() {
 	stmt, err := s.db.Preparex("SELECT ? + ?")
 	require.NoError(s.T(), err)
