@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -34,6 +35,25 @@ func TestGetShowBinaryLogQuery(t *testing.T) {
 			got := getShowBinaryLogQuery(tt.flavor, tt.serverVersion)
 			require.Equal(t, tt.expected, got)
 		})
+	}
+}
+
+func TestReplicationDelay(t *testing.T) {
+	c := &Canal{}
+	c.updateReplicationDelay(&replication.BinlogEvent{Header: &replication.EventHeader{
+		EventType: replication.XID_EVENT,
+		Timestamp: uint32(time.Now().Add(-10 * time.Second).Unix()),
+	}})
+	require.InDelta(t, 10, c.GetDelay(), 2)
+
+	// The server sends these without a timestamp.
+	for _, eventType := range []replication.EventType{
+		replication.ROTATE_EVENT,
+		replication.HEARTBEAT_EVENT,
+		replication.HEARTBEAT_LOG_EVENT_V2,
+	} {
+		c.updateReplicationDelay(&replication.BinlogEvent{Header: &replication.EventHeader{EventType: eventType}})
+		require.InDelta(t, 10, c.GetDelay(), 2, eventType)
 	}
 }
 

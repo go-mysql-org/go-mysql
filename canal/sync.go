@@ -267,6 +267,12 @@ func (c *Canal) updateTable(header *replication.EventHeader, db, table string) (
 }
 
 func (c *Canal) updateReplicationDelay(ev *replication.BinlogEvent) {
+	// Heartbeats and the rotate event at the start of a sync have no timestamp,
+	// so they don't tell anything about the delay.
+	if ev.Header.Timestamp == 0 {
+		return
+	}
+
 	var newDelay uint32
 	now := uint32(utils.Now().Unix())
 	if now >= ev.Header.Timestamp {
