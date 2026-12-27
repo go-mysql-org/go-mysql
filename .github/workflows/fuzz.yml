@@ -71,25 +71,32 @@ jobs:
           loop_budget_sec=$((75 * 60))
 
           fuzztime="${INPUT_FUZZTIME:-3m}"
-          if ! [[ "$fuzztime" =~ ^(([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+|[0-9]+x)$ ]]; then
-            echo "::error::Invalid fuzztime '$fuzztime'. Expected Go duration (e.g. 3m) or iteration count (e.g. 100000x)." >&2
+          if ! [[ "$fuzztime" =~ ^(([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+|[1-9][0-9]*x)$ ]]; then
+            echo "::error::Invalid fuzztime '$fuzztime'. Expected a positive Go duration (e.g. 3m) or positive iteration count (e.g. 100000x)." >&2
             exit 1
           fi
-          echo "fuzztime=${fuzztime}" >> "$GITHUB_OUTPUT"
 
-          fuzztime_sec=$(python3 - "$fuzztime" <<'PY'
+          if ! fuzztime_sec=$(python3 - "$fuzztime" <<'PY'
           import math, re, sys
 
           s = sys.argv[1]
           if s.endswith("x"):
+              if int(s[:-1]) <= 0:
+                  sys.exit(2)
               print(0)
               sys.exit(0)
 
           units = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
           total = sum(float(v) * units[u] for v, u in re.findall(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)", s))
+          if total <= 0:
+              sys.exit(2)
           print(max(1, math.ceil(total)))
           PY
-          )
+          ); then
+            echo "::error::Invalid fuzztime '$fuzztime': duration and iteration count must be greater than zero." >&2
+            exit 1
+          fi
+          echo "fuzztime=${fuzztime}" >> "$GITHUB_OUTPUT"
 
           mkdir -p fuzz-failure
           if ! go test -json -list='^Fuzz' ./... > fuzz-list.json; then
@@ -132,12 +139,11 @@ jobs:
             exit 1
           fi
 
-          if [ "$fuzztime_sec" -gt 0 ]; then
-            total_fuzz_sec=$((total_targets * fuzztime_sec))
-            if [ "$total_fuzz_sec" -gt "$loop_budget_sec" ]; then
-              echo "::error::Requested ${total_targets} target(s) x ${fuzztime} (${total_fuzz_sec}s) exceeds the ${loop_budget_sec}s fuzzing budget (90m job timeout minus 15m reserved for setup and reporting). Lower fuzztime or set a target filter." >&2
-              exit 1
-            fi
+          per_target_min_sec=$((fuzztime_sec > 0 ? fuzztime_sec + 30 : 30))
+          total_required_sec=$((total_targets * per_target_min_sec))
+          if [ "$total_required_sec" -gt "$loop_budget_sec" ]; then
+            echo "::error::Requested ${total_targets} target(s) x ${fuzztime} (minimum ${total_required_sec}s including 30s per-target overhead) exceeds the ${loop_budget_sec}s fuzzing budget (90m job timeout minus 15m reserved for setup and reporting). Lower fuzztime or set a target filter." >&2
+            exit 1
           fi
 
           echo "Discovered ${total_targets} fuzz target(s) (fuzztime=${fuzztime}, total loop budget=${loop_budget_sec}s)"
@@ -278,7 +284,11 @@ jobs:
             {
               echo "## Fuzz Failures (${#failed_targets[@]}/${total_targets})"
               echo ""
-              cat fuzz-failure/report.md
+              for target_name in "${failed_targets[@]}"; do
+                echo "- \`${target_name}\`"
+              done
+              echo ""
+              echo "Download workflow artifact \`fuzz-failure-${GITHUB_RUN_ID}\` for failing corpus files, reproduction commands, and logs."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -329,16 +339,7 @@ jobs:
             echo "- **Failed target(s)**: ${failed_summary}"
             echo "- **Artifact**: \`fuzz-failure-${RUN_ID}\` (attached to the workflow run above)"
             echo ""
-            if [ -s fuzz-failure/report.md ]; then
-              # Stay safely under GitHub's 65,536-character issue body limit.
-              head -c 55000 fuzz-failure/report.md
-              if [ "$(wc -c < fuzz-failure/report.md)" -gt 55000 ]; then
-                echo ""
-                echo "_(Output truncated; download artifact \`fuzz-failure-${RUN_ID}\` for full logs and corpus files.)_"
-              fi
-            else
-              echo "No detailed report was generated. Please inspect the workflow run logs above."
-            fi
+            echo "Crashing inputs and detailed logs are intentionally omitted from this public issue; inspect the workflow run and attached artifact to reproduce locally."
           } > fuzz-issue.md
 
           existing_issue=$(gh issue list \
