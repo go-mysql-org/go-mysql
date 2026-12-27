@@ -39,21 +39,37 @@ func TestGetShowBinaryLogQuery(t *testing.T) {
 }
 
 func TestReplicationDelay(t *testing.T) {
-	c := &Canal{}
-	c.updateReplicationDelay(&replication.BinlogEvent{Header: &replication.EventHeader{
-		EventType: replication.XID_EVENT,
-		Timestamp: uint32(time.Now().Add(-10 * time.Second).Unix()),
-	}})
-	require.InDelta(t, 10, c.GetDelay(), 2)
+	const day = 24 * 60 * 60
+	yesterday := uint32(time.Now().Unix()) - day
+	tests := []struct {
+		eventType replication.EventType
+		timestamp uint32
+		delay     uint32
+	}{
+		{replication.XID_EVENT, yesterday, day},
+		// These aren't changes, so the delay stays at 5.
+		{replication.HEARTBEAT_EVENT, 0, 5},
+		{replication.HEARTBEAT_LOG_EVENT_V2, 0, 5},
+		{replication.ROTATE_EVENT, 0, 5},
+		{replication.ROTATE_EVENT, yesterday, 5},
+		{replication.STOP_EVENT, yesterday, 5},
+		{replication.FORMAT_DESCRIPTION_EVENT, yesterday, 5},
+		{replication.PREVIOUS_GTIDS_EVENT, yesterday, 5},
+		{replication.MARIADB_GTID_LIST_EVENT, 0, 5},
+		{replication.MARIADB_GTID_LIST_EVENT, yesterday, 5},
+		{replication.MARIADB_BINLOG_CHECKPOINT_EVENT, yesterday, 5},
+	}
 
-	// The server sends these without a timestamp.
-	for _, eventType := range []replication.EventType{
-		replication.ROTATE_EVENT,
-		replication.HEARTBEAT_EVENT,
-		replication.HEARTBEAT_LOG_EVENT_V2,
-	} {
-		c.updateReplicationDelay(&replication.BinlogEvent{Header: &replication.EventHeader{EventType: eventType}})
-		require.InDelta(t, 10, c.GetDelay(), 2, eventType)
+	for _, tt := range tests {
+		t.Run(tt.eventType.String(), func(t *testing.T) {
+			c := &Canal{}
+			c.delay.Store(5)
+			c.updateReplicationDelay(&replication.BinlogEvent{Header: &replication.EventHeader{
+				EventType: tt.eventType,
+				Timestamp: tt.timestamp,
+			}})
+			require.InDelta(t, tt.delay, c.GetDelay(), 2)
+		})
 	}
 }
 

@@ -267,9 +267,17 @@ func (c *Canal) updateTable(header *replication.EventHeader, db, table string) (
 }
 
 func (c *Canal) updateReplicationDelay(ev *replication.BinlogEvent) {
-	// Heartbeats and the rotate event at the start of a sync have no timestamp,
-	// so they don't tell anything about the delay.
+	// Only changes tell something about the delay. Heartbeats and artificial
+	// events have no timestamp.
 	if ev.Header.Timestamp == 0 {
+		return
+	}
+	switch ev.Header.EventType {
+	case replication.FORMAT_DESCRIPTION_EVENT, replication.PREVIOUS_GTIDS_EVENT,
+		replication.MARIADB_GTID_LIST_EVENT, replication.MARIADB_BINLOG_CHECKPOINT_EVENT,
+		replication.ROTATE_EVENT, replication.STOP_EVENT:
+		// These are about the binlog file itself. After a reconnect they can be
+		// days old, even if there is no change left to read.
 		return
 	}
 
