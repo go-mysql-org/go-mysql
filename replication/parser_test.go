@@ -361,6 +361,8 @@ func TestParsePartialUpdateRowsEvent(t *testing.T) {
 		require.Len(t, rows[1].Rows, 2, tc.server)
 		require.Equal(t, []any{int32(1), nil, nil}, rows[1].Rows[0], tc.server)
 		require.Nil(t, rows[1].Rows[1][1], tc.server)
-		require.Contains(t, fmt.Sprint(rows[1].Rows[1][2]), "json_diff(op:Replace path:$.a value:2)", tc.server)
+		diffs := JsonDiffs{{Op: JsonDiffOperationReplace, Path: "$.a", Value: JSONBinary{JSONB_INT16, 0x02, 0x00}}}
+		require.Equal(t, diffs, rows[1].Rows[1][2], tc.server)
+		require.Equal(t, "json_diff(op:Replace path:$.a value:2)", fmt.Sprint(rows[1].Rows[1][2]), tc.server)
 	}
 }

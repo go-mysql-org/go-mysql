@@ -136,6 +136,7 @@ type BinlogSyncerConfig struct {
 	//     MySQL-style text).
 	//   - Only applies to JSON columns; non-JSON DECIMAL/DATE/etc. columns
 	//     are unaffected.
+	//   - Does not affect the values in [JsonDiffs].
 	RenderJSONAsMySQLText bool
 
 	// JSONAsBinary returns a JSON document as [JSONBinary], the bytes that
@@ -144,12 +145,12 @@ type BinlogSyncerConfig struct {
 	//
 	// Some values of a JSON column still have another Go type: a SQL NULL is
 	// nil, an empty value (INSERT IGNORE can store one) is an empty []byte,
-	// and a partial update is a [JsonDiffs], whose values are text.
+	// and a partial update is a [JsonDiffs], with or without this option.
 	// MariaDB stores JSON as text, which is returned as []byte.
 	//
-	// The documents are not decoded, so a corrupted one is not an error. In
-	// JSON columns, RenderJSONAsMySQLText, UseDecimal and
-	// UseFloatWithTrailingZero then apply only to the values of JsonDiffs.
+	// The documents are not decoded, so a corrupted one is not an error.
+	// RenderJSONAsMySQLText, UseDecimal and UseFloatWithTrailingZero then have
+	// no effect on JSON columns.
 	JSONAsBinary bool
 
 	// RecvBufferSize sets the size in bytes of the operating system's receive buffer associated with the connection.
