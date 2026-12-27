@@ -214,8 +214,14 @@ func (c *Conn) readAuthData(data []byte, pos int) (auth []byte, authLen int, new
 	return auth, authLen, pos, nil
 }
 
-// Public Key Retrieval
-// See: https://dev.mysql.com/doc/internals/en/public-key-retrieval.html
+// handlePublicKeyRetrieval answers a sha256_password client that asks for the
+// RSA public key (a single 0x01 byte) and authenticates it with the encrypted
+// password it sends next. It returns true if authData is not such a request.
+//
+// The key is sent as Protocol::AuthMoreData:
+// https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_connection_phase_packets_protocol_auth_more_data.html
+// The exchange itself is only documented by the MySQL source:
+// https://github.com/mysql/mysql-server/blob/mysql-8.4.8/sql/auth/sql_authentication.cc#L4777-L4787
 func (c *Conn) handlePublicKeyRetrieval(authData []byte) (bool, error) {
 	// if the client use 'sha256_password' auth method, and request for a public key
 	// we send back a keyfile with Protocol::AuthMoreData
@@ -227,7 +233,15 @@ func (c *Conn) handlePublicKeyRetrieval(authData []byte) (bool, error) {
 			return false, err
 		}
 
-		return false, c.handleAuthSwitchResponse()
+		// The next packet must be the encrypted password, as in MySQL. Do not
+		// dispatch it as a new auth response: a client that keeps requesting
+		// the key would recurse here until the stack overflows, which ends the
+		// process.
+		authData, err := c.readAuthSwitchRequestResponse()
+		if err != nil {
+			return false, err
+		}
+		return false, c.compareSha256PasswordAuthData(authData, c.credential)
 	}
 	return true, nil
 }

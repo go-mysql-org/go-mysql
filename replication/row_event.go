@@ -1139,8 +1139,17 @@ const (
 	EnumBinlogRowValueOptionsPartialJsonUpdates = EnumBinlogRowValueOptions(iota + 1)
 )
 
+// errRowsEventTruncated returns the error for a rows event whose header ends
+// inside the named field, or whose field is longer than the rest of the event.
+func errRowsEventTruncated(field string) error {
+	return fmt.Errorf("RowsEvent: truncated %s: %w", field, io.ErrUnexpectedEOF)
+}
+
 func (e *RowsEvent) DecodeHeader(data []byte) (int, error) {
 	pos := 0
+	if len(data) < e.tableIDSize+2 {
+		return 0, errRowsEventTruncated("table id and flags")
+	}
 	e.TableID = mysql.FixedLengthInt(data[0:e.tableIDSize])
 	pos += e.tableIDSize
 
@@ -1148,31 +1157,51 @@ func (e *RowsEvent) DecodeHeader(data []byte) (int, error) {
 	pos += 2
 
 	if e.Version == 2 {
-		dataLen := binary.LittleEndian.Uint16(data[pos:])
+		if len(data) < pos+2 {
+			return 0, errRowsEventTruncated("extra data length")
+		}
+		// The length counts its own 2 bytes.
+		dataLen := int(binary.LittleEndian.Uint16(data[pos:]))
 		pos += 2
+		if dataLen < 2 {
+			return 0, errors.Errorf("RowsEvent: invalid extra data length %d", dataLen)
+		}
+		if len(data) < pos+dataLen-2 {
+			return 0, errRowsEventTruncated("extra data")
+		}
 		if dataLen > 2 {
-			err := e.decodeExtraData(data[pos:])
+			err := e.decodeExtraData(data[pos : pos+dataLen-2])
 			if err != nil {
 				return 0, err
 			}
 		}
-		pos += int(dataLen - 2)
+		pos += dataLen - 2
 	}
 
 	var n int
-	e.ColumnCount, _, n = mysql.LengthEncodedInt(data[pos:])
+	var ok bool
+	e.ColumnCount, n, ok = readLengthEncodedInt(data[pos:])
+	if !ok {
+		return 0, errRowsEventTruncated("column count")
+	}
 	pos += n
 
-	bitCount := bitmapByteSize(int(e.ColumnCount))
+	// Compare and divide in uint64: a large column count overflows int.
+	if e.ColumnCount > uint64(len(data)-pos)*8 {
+		return 0, errRowsEventTruncated("column bitmap")
+	}
+	bitCount := int((e.ColumnCount + 7) / 8)
 	e.ColumnBitmap1 = data[pos : pos+bitCount]
 	pos += bitCount
 
 	if e.needBitmap2 {
+		if len(data)-pos < bitCount {
+			return 0, errRowsEventTruncated("after image column bitmap")
+		}
 		e.ColumnBitmap2 = data[pos : pos+bitCount]
 		pos += bitCount
 	}
 
-	var ok bool
 	e.Table, ok = e.tables[e.TableID]
 	if !ok {
 		if len(e.tables) > 0 {
@@ -1183,24 +1212,37 @@ func (e *RowsEvent) DecodeHeader(data []byte) (int, error) {
 	return pos, nil
 }
 
-func (e *RowsEvent) decodeExtraData(data []byte) (err2 error) {
-	pos := 0
-	extraDataType := data[pos]
-	pos++
-	switch extraDataType {
+// decodeExtraData decodes the extra data of a version 2 rows event, without
+// its length: a type code and the info of that type. data is not empty.
+func (e *RowsEvent) decodeExtraData(data []byte) error {
+	switch data[0] {
 	case ENUM_EXTRA_ROW_INFO_TYPECODE_NDB:
-		ndbLength := int(data[pos])
-		pos++
-		e.NdbFormat = data[pos]
-		pos++
-		e.NdbData = data[pos : pos+ndbLength-2]
+		// A length that counts itself and the format byte, the format, and
+		// the NDB data.
+		if len(data) < 2 {
+			return errRowsEventTruncated("NDB extra row info")
+		}
+		ndbLength := int(data[1])
+		if ndbLength < 2 {
+			return errors.Errorf("RowsEvent: invalid NDB extra row info length %d", ndbLength)
+		}
+		if len(data) < 1+ndbLength {
+			return errRowsEventTruncated("NDB extra row info")
+		}
+		e.NdbFormat = data[2]
+		e.NdbData = data[3 : 1+ndbLength]
 	case ENUM_EXTRA_ROW_INFO_TYPECODE_PARTITION:
 		if e.eventType == UPDATE_ROWS_EVENTv1 || e.eventType == UPDATE_ROWS_EVENTv2 || e.eventType == PARTIAL_UPDATE_ROWS_EVENT {
-			e.PartitionId = binary.LittleEndian.Uint16(data[pos:])
-			pos += 2
-			e.SourcePartitionId = binary.LittleEndian.Uint16(data[pos:])
+			if len(data) < 5 {
+				return errRowsEventTruncated("partition ids")
+			}
+			e.PartitionId = binary.LittleEndian.Uint16(data[1:])
+			e.SourcePartitionId = binary.LittleEndian.Uint16(data[3:])
 		} else {
-			e.PartitionId = binary.LittleEndian.Uint16(data[pos:])
+			if len(data) < 3 {
+				return errRowsEventTruncated("partition id")
+			}
+			e.PartitionId = binary.LittleEndian.Uint16(data[1:])
 		}
 	}
 	return nil

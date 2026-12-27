@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"math"
 	"runtime"
 	"slices"
 	"testing"
@@ -218,6 +219,30 @@ func TestTransactionPayloadEventDecodeInvalidPayload(t *testing.T) {
 	e.CompressionType = ZSTD
 	e.Payload = []byte("not a zstd frame")
 	require.Error(t, e.decodePayload())
+}
+
+// TestTransactionPayloadEventDecodeEventTooLong checks that an event that is
+// longer than the rest of the payload gives an error, also when the end of the
+// event does not fit into 32 bits.
+func TestTransactionPayloadEventDecodeEventTooLong(t *testing.T) {
+	first := append(eventHeader(IGNORABLE_EVENT, 27), make([]byte, 8)...)
+	for _, tc := range []struct {
+		name string
+		size uint32
+	}{
+		{"one byte too long", EventHeaderSize + 1},
+		{"2 GiB", 1 << 31},
+		{"end wraps to 0", math.MaxUint32 - 27 + 1},
+		{"end wraps to 10", math.MaxUint32 - 27 + 11},
+		{"largest", math.MaxUint32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := slices.Concat(first, eventHeader(IGNORABLE_EVENT, tc.size))
+			raw := rawPayloadEvent(5000, ZSTD, uint64(len(payload)), singleSegmentFrame(t, payload))
+			_, err := payloadParser(false).Parse(raw)
+			require.ErrorContains(t, err, "exceeds payload length")
+		})
+	}
 }
 
 // TestPayloadDecoderPoolInvalidConcurrency verifies the explicit decoder

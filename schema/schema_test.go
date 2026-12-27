@@ -177,6 +177,40 @@ func (s *schemaTestSuite) TestSchemaColumnExtraFlags() {
 	require.Equal(s.T(), ta, taSQLDb)
 }
 
+func (s *schemaTestSuite) TestSchemaEnumSetMembers() {
+	_, err := s.conn.Execute(`DROP TABLE IF EXISTS schema_enum_set_test`)
+	require.NoError(s.T(), err)
+
+	_, err = s.conn.Execute(`
+        CREATE TABLE schema_enum_set_test (
+            size ENUM('S,M','L','it''s','','x\\y','l1\nl2','r\rs','n\0l','(b)') CHARACTER SET utf8mb4,
+            flags SET('it''s','q)','w') CHARACTER SET utf8mb4,
+            sign ENUM('unsigned','signed'),
+            fill SET('zerofill','none'),
+            num INT UNSIGNED
+        ) ENGINE = INNODB;
+    `)
+	require.NoError(s.T(), err)
+
+	ta, err := NewTable(s.conn, *schema, "schema_enum_set_test")
+	require.NoError(s.T(), err)
+
+	require.Equal(s.T(), []string{"S,M", "L", "it's", "", `x\y`, "l1\nl2", "r\rs", "n\x00l", "(b)"}, ta.Columns[0].EnumValues)
+	require.Equal(s.T(), []string{"it's", "q)", "w"}, ta.Columns[1].SetValues)
+	require.Equal(s.T(), []string{"unsigned", "signed"}, ta.Columns[2].EnumValues)
+	require.Equal(s.T(), []string{"zerofill", "none"}, ta.Columns[3].SetValues)
+
+	// The words "unsigned" and "zerofill" in a member don't make the column unsigned.
+	require.False(s.T(), ta.Columns[2].IsUnsigned)
+	require.False(s.T(), ta.Columns[3].IsUnsigned)
+	require.Equal(s.T(), []int{4}, ta.UnsignedColumns)
+
+	taSQLDb, err := NewTableFromSqlDB(s.sqlDB, *schema, "schema_enum_set_test")
+	require.NoError(s.T(), err)
+
+	require.Equal(s.T(), ta, taSQLDb)
+}
+
 func (s *schemaTestSuite) TestQuoteSchema() {
 	str := "CREATE TABLE IF NOT EXISTS `a-b_test` (`a.b` INT) ENGINE = INNODB"
 

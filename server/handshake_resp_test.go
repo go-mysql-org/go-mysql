@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mocks"
@@ -413,4 +414,53 @@ func TestReadAttributes_TruncatedLength(t *testing.T) {
 		require.ErrorAs(t, err, &myErr, "%x", data)
 		require.EqualValues(t, mysql.ER_HANDSHAKE_ERROR, myErr.Code, "%x", data)
 	}
+}
+
+// A client may ask for the RSA public key once. Answering every request
+// recursed for each one, so that an unauthenticated client could overflow the
+// stack, which ends the whole process.
+func TestSha256PasswordPublicKeyRequestedOnce(t *testing.T) {
+	srv := NewServer("8.0.12", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_SHA256_PASSWORD, test_keys.RSAKey(), tlsConf)
+	auth := NewInMemoryAuthenticationHandler(mysql.AUTH_SHA256_PASSWORD)
+	require.NoError(t, auth.AddUser("u", "secret"))
+
+	clientSide, serverSide := net.Pipe()
+	defer clientSide.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	require.NoError(t, clientSide.SetDeadline(deadline))
+	require.NoError(t, serverSide.SetDeadline(deadline))
+
+	serverErr := make(chan error, 1)
+	go func() {
+		_, err := srv.NewCustomizedConn(serverSide, auth, EmptyHandler{})
+		serverErr <- err
+	}()
+
+	c := packet.NewConn(clientSide)
+	_, err := c.ReadPacket() // initial handshake
+	require.NoError(t, err)
+
+	keyRequest := []byte{0x01}
+	capability := mysql.CLIENT_PROTOCOL_41 | mysql.CLIENT_SECURE_CONNECTION | mysql.CLIENT_PLUGIN_AUTH
+	resp := make([]byte, 4, 128) // packet header
+	resp = binary.LittleEndian.AppendUint32(resp, capability)
+	resp = append(resp, 0, 0, 0, 0)            // max packet size
+	resp = append(resp, 33)                    // character set
+	resp = append(resp, make([]byte, 23)...)   // reserved
+	resp = append(resp, 'u', 0)                // user
+	resp = append(resp, byte(len(keyRequest))) // auth response
+	resp = append(resp, keyRequest...)
+	resp = append(resp, mysql.AUTH_SHA256_PASSWORD...)
+	resp = append(resp, 0)
+	require.NoError(t, c.WritePacket(resp))
+
+	data, err := c.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, mysql.MORE_DATE_HEADER, data[0], "the first request gets the public key")
+
+	require.NoError(t, c.WritePacket(append(make([]byte, 4), keyRequest...)))
+	data, err = c.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, mysql.ERR_HEADER, data[0], "the second request is refused")
+	require.Error(t, <-serverErr)
 }
