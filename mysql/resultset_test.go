@@ -3,6 +3,7 @@ package mysql
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -172,4 +173,30 @@ func TestBuildSimpleBinaryResultsetNullFirstRow(t *testing.T) {
 
 	_, err = BuildSimpleBinaryResultset([]string{"c"}, [][]any{{int64(1)}, {"abc"}})
 	require.ErrorContains(t, err, "row types aren't consistent")
+}
+
+// A zero time.Time is the zero DATETIME, which takes a length byte of 0 and
+// no payload. Without that byte the following columns are read from the
+// wrong offset.
+func TestBuildSimpleBinaryResultsetZeroTime(t *testing.T) {
+	r, err := BuildSimpleBinaryResultset(
+		[]string{"created", "name"},
+		[][]any{
+			{time.Time{}, "abc"},
+			{time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC), "def"},
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, MYSQL_TYPE_DATETIME, r.Fields[0].Type)
+	require.Equal(t, RowData{0x00, 0x00, 0x00, 0x03, 'a', 'b', 'c'}, r.RowDatas[0])
+
+	row, err := r.RowDatas[0].ParseBinary(r.Fields, nil)
+	require.NoError(t, err)
+	require.Equal(t, "0000-00-00 00:00:00", string(row[0].AsString()))
+	require.Equal(t, "abc", string(row[1].AsString()))
+
+	row, err = r.RowDatas[1].ParseBinary(r.Fields, nil)
+	require.NoError(t, err)
+	require.Equal(t, "2020-01-02 03:04:05", string(row[0].AsString()))
+	require.Equal(t, "def", string(row[1].AsString()))
 }
