@@ -2,9 +2,12 @@ package replication
 
 import (
 	"bytes"
+	"encoding/base64"
+	"fmt"
 	"math"
 	"strconv"
 
+	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/goccy/go-json"
 )
 
@@ -66,6 +69,38 @@ func (f jsonMySQLDouble) MarshalJSON() ([]byte, error) {
 	return []byte(formatMySQLDouble(float64(f))), nil
 }
 
+// jsonOpaque is a JSONB OPAQUE value other than a DECIMAL, a date or a time.
+type jsonOpaque struct {
+	tp   byte
+	data []byte
+}
+
+func (o jsonOpaque) MarshalJSON() ([]byte, error) {
+	return []byte(`"` + o.prefix() + base64.StdEncoding.EncodeToString(o.data) + `"`), nil
+}
+
+func (o jsonOpaque) prefix() string {
+	return "base64:type" + strconv.Itoa(int(o.tp)) + ":"
+}
+
+// mysqlString returns the string that MySQL shows for o: the payload itself
+// for a VAR_STRING, base64 in lines of 76 characters for other types.
+func (o jsonOpaque) mysqlString() []byte {
+	if o.tp == mysql.MYSQL_TYPE_VAR_STRING {
+		return o.data
+	}
+
+	const lineBytes = 76 / 4 * 3
+	out := []byte(o.prefix())
+	for i := 0; i < len(o.data); i += lineBytes {
+		if i > 0 {
+			out = append(out, '\n')
+		}
+		out = base64.StdEncoding.AppendEncode(out, o.data[i:min(i+lineBytes, len(o.data))])
+	}
+	return out
+}
+
 // jsonObject preserves JSONB key order (length-then-bytes, which is what
 // MySQL emits) instead of going through map[string]any, which json.Marshal
 // would sort lexicographically.
@@ -92,6 +127,54 @@ func (o jsonObject) MarshalJSON() ([]byte, error) {
 	}
 	buf.WriteByte('}')
 	return buf.Bytes(), nil
+}
+
+// writeMySQLJSON writes a value that jsonBinaryDecoder returned in
+// mysqlTextMode the way MySQL shows it. Unlike json.Marshal it puts a space
+// after ',' and ':' and does not escape '<', '>' and '&'.
+func writeMySQLJSON(buf *bytes.Buffer, v any) {
+	writeString := func(s []byte) {
+		buf.WriteByte('"')
+		writeJSONString(buf, s)
+		buf.WriteByte('"')
+	}
+
+	switch v := v.(type) {
+	case nil:
+		buf.WriteString("null")
+	case jsonObject:
+		buf.WriteByte('{')
+		for i, k := range v.keys {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			writeString([]byte(k))
+			buf.WriteString(": ")
+			writeMySQLJSON(buf, v.values[i])
+		}
+		buf.WriteByte('}')
+	case []any:
+		buf.WriteByte('[')
+		for i := range v {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			writeMySQLJSON(buf, v[i])
+		}
+		buf.WriteByte(']')
+	case jsonString:
+		writeString([]byte(v))
+	case string: // DATE, TIME, DATETIME, TIMESTAMP
+		writeString([]byte(v))
+	case jsonOpaque:
+		writeString(v.mysqlString())
+	case jsonRawNumber:
+		buf.WriteString(string(v))
+	case jsonMySQLDouble:
+		buf.WriteString(formatMySQLDouble(float64(v)))
+	default: // bool and the integer types
+		fmt.Fprint(buf, v)
+	}
 }
 
 // formatMySQLDouble returns the bytes MySQL emits for a JSON DOUBLE.

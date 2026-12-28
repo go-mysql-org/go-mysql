@@ -4,9 +4,12 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"path"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -312,18 +315,13 @@ func (t *testSyncerSuite) setupTest(flavor string) {
 	t.b = NewBinlogSyncer(cfg)
 }
 
-func (t *testSyncerSuite) testPositionSync() {
-	// get current master binlog file and position
+// binlogPosition returns the current binlog file and position of the server.
+func (t *testSyncerSuite) binlogPosition() mysql.Position {
 	showBinlogStatus := "SHOW BINLOG STATUS"
-	showReplicas := "SHOW SLAVE HOSTS"
 	if t.flavor == mysql.MySQLFlavor {
 		showBinlogStatus = "SHOW BINARY LOG STATUS"
-		showReplicas = "SHOW REPLICAS"
-	}
-	if t.flavor == mysql.MySQLFlavor {
 		if eq, err := t.c.CompareServerVersion("8.4.0"); (err == nil) && (eq < 0) {
 			showBinlogStatus = "SHOW MASTER STATUS"
-			showReplicas = "SHOW SLAVE HOSTS"
 		}
 	} else if eq, err := t.c.CompareServerVersion("10.5.2"); (err == nil) && (eq < 0) {
 		showBinlogStatus = "SHOW MASTER STATUS"
@@ -333,10 +331,22 @@ func (t *testSyncerSuite) testPositionSync() {
 	binFile, _ := r.GetString(0, 0)
 	binPos, _ := r.GetInt(0, 1)
 
-	s, err := t.b.StartSync(mysql.Position{Name: binFile, Pos: uint32(binPos)})
+	return mysql.Position{Name: binFile, Pos: uint32(binPos)}
+}
+
+func (t *testSyncerSuite) testPositionSync() {
+	showReplicas := "SHOW SLAVE HOSTS"
+	if t.flavor == mysql.MySQLFlavor {
+		showReplicas = "SHOW REPLICAS"
+		if eq, err := t.c.CompareServerVersion("8.4.0"); (err == nil) && (eq < 0) {
+			showReplicas = "SHOW SLAVE HOSTS"
+		}
+	}
+
+	s, err := t.b.StartSync(t.binlogPosition())
 	require.NoError(t.T(), err)
 
-	r, err = t.c.Execute(showReplicas)
+	r, err := t.c.Execute(showReplicas)
 	require.NoError(t.T(), err)
 
 	// List of replicas must not be empty
@@ -489,4 +499,238 @@ func (t *testSyncerSuite) TestMysqlBinlogCodec() {
 		err = p.ParseFile(path.Join(binlogDir, file), 0, f)
 		require.NoError(t.T(), err)
 	}
+}
+
+func (t *testSyncerSuite) TestMysqlReconnectKeepsOneDump() {
+	t.setupTest(mysql.MySQLFlavor)
+	t.testReconnectKeepsOneDump()
+}
+
+func (t *testSyncerSuite) TestMariadbReconnectKeepsOneDump() {
+	t.setupTest(mysql.MariaDBFlavor)
+	t.testReconnectKeepsOneDump()
+}
+
+// testReconnectKeepsOneDump checks that a syncer does not KILL its previous
+// dump connection when it reconnects, and that the server ends that dump
+// itself. MySQL 5.6 and later end an older dump with the same replica UUID,
+// which each syncer keeps across reconnects, so two syncers with the same
+// ServerID keep a dump each. MySQL 5.5 and MariaDB end an older dump with the
+// same server_id, so there the syncers get distinct ServerIDs.
+func (t *testSyncerSuite) testReconnectKeepsOneDump() {
+	serverIDs := []uint32{201, 201}
+	if eq, err := t.c.CompareServerVersion("5.6.0"); t.flavor == mysql.MariaDBFlavor || (err == nil && eq < 0) {
+		serverIDs = []uint32{201, 202}
+	}
+
+	t.testExecute("DROP TABLE IF EXISTS test_reconnect")
+	t.testExecute("CREATE TABLE test_reconnect (id INT PRIMARY KEY)")
+	pos := t.binlogPosition()
+
+	syncers := make([]*BinlogSyncer, len(serverIDs))
+	streamers := make([]*BinlogStreamer, len(serverIDs))
+	recorders := make([]*queryRecorder, len(serverIDs))
+	seen := map[uint32]bool{} // every dump connection of the syncers
+	for i, serverID := range serverIDs {
+		recorders[i] = new(queryRecorder)
+		cfg := t.b.cfg
+		cfg.ServerID = serverID
+		cfg.Dialer = recorders[i].dial
+		syncers[i] = NewBinlogSyncer(cfg)
+		t.T().Cleanup(syncers[i].Close)
+
+		var err error
+		streamers[i], err = syncers[i].StartSync(pos)
+		require.NoError(t.T(), err)
+		t.waitForStart(streamers[i])
+		seen[dumpConnectionID(syncers[i])] = true
+	}
+
+	const reconnects = 3
+	for range reconnects {
+		current := forceReconnect(t.T(), syncers)
+		for _, id := range current {
+			seen[id] = true
+		}
+		// The server ends the previous dumps, so each syncer has one left.
+		t.waitForDumps(seen, current)
+	}
+
+	for i, r := range recorders {
+		require.Empty(t.T(), r.queriesWith("KILL"), "syncer %d", i)
+		// One UUID per syncer, the same on every connection.
+		uuids := r.queriesWith("SET @slave_uuid")
+		require.Len(t.T(), uuids, reconnects+1, "syncer %d", i)
+		for _, q := range uuids {
+			require.Equal(t.T(), uuids[0], q, "syncer %d", i)
+		}
+	}
+	require.NotEqual(t.T(), recorders[0].queriesWith("SET @slave_uuid")[0], recorders[1].queriesWith("SET @slave_uuid")[0])
+
+	// Both syncers still stream.
+	t.testExecute("SET SESSION binlog_format = 'ROW'")
+	t.testExecute("INSERT INTO test_reconnect VALUES (1)")
+	for i, s := range streamers {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		for {
+			e, err := s.GetEvent(ctx)
+			require.NoError(t.T(), err, "syncer %d", i)
+			if r, ok := e.Event.(*RowsEvent); ok && string(r.Table.Table) == "test_reconnect" {
+				break
+			}
+		}
+		cancel()
+	}
+}
+
+func (t *testSyncerSuite) TestMysqlCloseKillsLastDump() {
+	t.setupTest(mysql.MySQLFlavor)
+	t.testCloseKillsLastDump()
+}
+
+func (t *testSyncerSuite) TestMariadbCloseKillsLastDump() {
+	t.setupTest(mysql.MariaDBFlavor)
+	t.testCloseKillsLastDump()
+}
+
+// testCloseKillsLastDump checks that Close, reaching the server the dump is
+// on, kills the dump connection. The cases where it must not are tested
+// against a fake server in binlogsyncer_close_test.go.
+func (t *testSyncerSuite) testCloseKillsLastDump() {
+	rec := new(queryRecorder)
+	cfg := t.b.cfg
+	cfg.ServerID = 203
+	cfg.Dialer = rec.dial
+	b := NewBinlogSyncer(cfg)
+	t.T().Cleanup(b.Close)
+
+	s, err := b.StartSync(t.binlogPosition())
+	require.NoError(t.T(), err)
+	t.waitForStart(s)
+
+	id := dumpConnectionID(b)
+	b.Close()
+	require.Len(t.T(), rec.queriesWith("KILL"), 1)
+	require.Len(t.T(), rec.queriesWith(fmt.Sprintf("KILL %d", id)), 1)
+	t.waitForDumps(map[uint32]bool{id: true}, nil)
+}
+
+// waitForStart waits for the first event of s: the dump has started, and the
+// syncer knows the position to resume from.
+func (t *testSyncerSuite) waitForStart(s *BinlogStreamer) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := s.GetEvent(ctx)
+	require.NoError(t.T(), err)
+}
+
+// waitForDumps waits until, of the connections in seen, exactly those in want
+// are dump connections on the server.
+func (t *testSyncerSuite) waitForDumps(seen map[uint32]bool, want []uint32) {
+	want = slices.Sorted(slices.Values(want))
+	var got []uint32
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		r, err := t.c.Execute("SHOW PROCESSLIST")
+		require.NoError(t.T(), err)
+		got = got[:0]
+		for i := range r.RowNumber() {
+			id, err := r.GetUintByName(i, "Id")
+			require.NoError(t.T(), err)
+			command, err := r.GetStringByName(i, "Command")
+			require.NoError(t.T(), err)
+			if seen[uint32(id)] && strings.HasPrefix(command, "Binlog Dump") {
+				got = append(got, uint32(id))
+			}
+		}
+		slices.Sort(got)
+		if slices.Equal(got, want) {
+			return
+		}
+	}
+	t.T().Fatalf("dump connections %v, want %v", got, want)
+}
+
+// dumpConnectionID returns the id of the syncer's current dump connection.
+func dumpConnectionID(b *BinlogSyncer) uint32 {
+	b.m.RLock()
+	defer b.m.RUnlock()
+	return b.lastConnectionID
+}
+
+// forceReconnect makes the next read of each syncer fail, so that it
+// reconnects while the server still runs the dump of its old connection, and
+// returns the ids of the new connections.
+func forceReconnect(t *testing.T, syncers []*BinlogSyncer) []uint32 {
+	old := make([]uint32, len(syncers))
+	for i, b := range syncers {
+		b.m.Lock()
+		old[i] = b.lastConnectionID
+		err := b.c.SetReadDeadline(time.Now())
+		b.m.Unlock()
+		require.NoError(t, err)
+	}
+
+	ids := make([]uint32, len(syncers))
+	require.Eventually(t, func() bool {
+		for i, b := range syncers {
+			if ids[i] = dumpConnectionID(b); ids[i] == old[i] {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 50*time.Millisecond)
+	return ids
+}
+
+// queryRecorder records the statements a BinlogSyncer sends on the
+// connections it opens through dial.
+type queryRecorder struct {
+	mu      sync.Mutex
+	queries []string
+}
+
+func (r *queryRecorder) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return &recordingConn{Conn: conn, r: r}, nil
+}
+
+// queriesWith returns the recorded queries that contain s.
+func (r *queryRecorder) queriesWith(s string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, q := range r.queries {
+		if strings.Contains(q, s) {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// recordingConn records the payload of each COM_QUERY packet written to it:
+// the statement, after the query attributes if the client sends them.
+type recordingConn struct {
+	net.Conn
+	r   *queryRecorder
+	buf []byte
+}
+
+func (c *recordingConn) Write(p []byte) (int, error) {
+	c.buf = append(c.buf, p...)
+	for len(c.buf) >= 4 {
+		n := 4 + (int(c.buf[0]) | int(c.buf[1])<<8 | int(c.buf[2])<<16)
+		if len(c.buf) < n {
+			break
+		}
+		if n > 4 && c.buf[4] == mysql.COM_QUERY {
+			c.r.mu.Lock()
+			c.r.queries = append(c.r.queries, string(c.buf[5:n]))
+			c.r.mu.Unlock()
+		}
+		c.buf = c.buf[n:]
+	}
+	return c.Conn.Write(p)
 }

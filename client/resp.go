@@ -479,6 +479,9 @@ func (c *Conn) readResultRows(result *mysql.Result, isBinary bool) (err error) {
 				affectedRows, _, n := mysql.LengthEncodedInt(data[1:])
 				insertID, _, m := mysql.LengthEncodedInt(data[1+n:])
 				result.Status = binary.LittleEndian.Uint16(data[1+n+m:])
+				if len(data) >= 1+n+m+4 {
+					result.Warnings = binary.LittleEndian.Uint16(data[1+n+m+2:])
+				}
 				result.AffectedRows = affectedRows
 				result.InsertId = insertID
 				c.status = result.Status
@@ -532,6 +535,9 @@ func (c *Conn) readResultRowsStreaming(result *mysql.Result, isBinary bool, perR
 				affectedRows, _, n := mysql.LengthEncodedInt(data[1:])
 				insertID, _, m := mysql.LengthEncodedInt(data[1+n:])
 				result.Status = binary.LittleEndian.Uint16(data[1+n+m:])
+				if len(data) >= 1+n+m+4 {
+					result.Warnings = binary.LittleEndian.Uint16(data[1+n+m+2:])
+				}
 				result.AffectedRows = affectedRows
 				result.InsertId = insertID
 				c.status = result.Status
