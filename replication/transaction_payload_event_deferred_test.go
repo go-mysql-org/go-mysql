@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math"
 	"os"
 	"runtime"
@@ -334,12 +335,7 @@ func TestTransactionPayloadEventDecodeEventsErrors(t *testing.T) {
 		{
 			name:    "XID event without a body",
 			payload: streamFrame(t, eventHeader(XID_EVENT, EventHeaderSize)), uncompressedSize: EventHeaderSize,
-			wantErr: "TransactionPayloadEvent: XIDEvent at offset 0: panic: runtime error: index out of range",
-		},
-		{
-			name:    "event decoder panics after other events",
-			payload: streamFrame(t, append(append([]byte{}, stream[:xidStart]...), eventHeader(XID_EVENT, EventHeaderSize)...)), uncompressedSize: uint64(xidStart + EventHeaderSize),
-			wantErr: "TransactionPayloadEvent: XIDEvent at offset 2415: panic: runtime error: index out of range", wantEvents: 7,
+			wantErr: "XIDEvent: truncated XID", wantErrIs: io.ErrUnexpectedEOF,
 		},
 		{
 			name:    "data after the frame",
@@ -417,6 +413,19 @@ func TestTransactionPayloadEventDecodeEventsErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTransactionPayloadEventDecodeEventsPanic checks that a panic in the
+// parser, here in a decode hook, comes back as an error.
+func TestTransactionPayloadEventDecodeEventsPanic(t *testing.T) {
+	stream := fixtureStream(t)
+	p := payloadParser(true)
+	p.SetRowsEventDecodeFunc(func(*RowsEvent, []byte) error { panic("hook") })
+
+	events, err := collectEvents(parsePayloadEvent(t, p, rawPayloadEvent(5000, ZSTD, uint64(len(stream)), streamFrame(t, stream))))
+	require.EqualError(t, err, fmt.Sprintf("TransactionPayloadEvent: WriteRowsEventV2 at offset %d: panic: hook", eventEnds(stream)[1]))
+	require.Len(t, events, 2)
+	require.Nil(t, p.deferredDecoders.Get())
 }
 
 // TestTransactionPayloadEventDecodeEventsCallbackError checks that an error
