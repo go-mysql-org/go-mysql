@@ -801,6 +801,82 @@ func TestJSONBinaryOverlappingValues(t *testing.T) {
 	require.Equal(t, `{"k":"`+strings.Repeat("s", 100)+`"}`, string(out))
 }
 
+func TestJSONBinaryString(t *testing.T) {
+	opaque := func(tp byte, data string) JSONBinary {
+		return append(JSONBinary{JSONB_OPAQUE, tp, byte(len(data))}, data...)
+	}
+	b57 := strings.Repeat("eHh4", 19)
+	for _, tt := range []struct {
+		name string
+		doc  JSONBinary
+		want string
+	}{
+		{"object", JSONBinary{
+			JSONB_SMALL_OBJECT, 0x02, 0x00, 0x16, 0x00,
+			0x12, 0x00, 0x01, 0x00, 0x13, 0x00, 0x01, 0x00,
+			JSONB_INT16, 0x01, 0x00, JSONB_STRING, 0x14, 0x00,
+			'a', 'b', 0x01, 'x',
+		}, `{"a": 1, "b": "x"}`},
+		{"array", JSONBinary(jsonbSharedArrays(0)), `[1, 1]`},
+		{"null", JSONBinary{JSONB_LITERAL, JSONB_NULL_LITERAL}, `null`},
+		{"true", JSONBinary{JSONB_LITERAL, JSONB_TRUE_LITERAL}, `true`},
+		{"string", JSONBinary("\x0c\x08<a>&\"\\\n\xe9"), "\"<a>&\\\"\\\\\\n\xe9\""},
+		{"DOUBLE", JSONBinary{JSONB_DOUBLE, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f}, `1.0`},
+		{"DATE", opaque(mysql.MYSQL_TYPE_DATE, string(encodeJSONDateTimePayload(t, 2024, 1, 15, 0, 0, 0, 0))), `"2024-01-15"`},
+		{"DECIMAL", JSONBinary{JSONB_OPAQUE, mysql.MYSQL_TYPE_NEWDECIMAL, 0x03, 0x02, 0x02, 0x8c}, `0.12`},
+		{"BLOB, 57 bytes", opaque(mysql.MYSQL_TYPE_BLOB, strings.Repeat("x", 57)), `"base64:type252:` + b57 + `"`},
+		{"BLOB, 58 bytes", opaque(mysql.MYSQL_TYPE_BLOB, strings.Repeat("x", 58)), `"base64:type252:` + b57 + `\neA=="`},
+		{"VAR_STRING", opaque(mysql.MYSQL_TYPE_VAR_STRING, `a"b`), `"a\"b"`},
+
+		{"no document", nil, ""},
+		{"corrupted document", JSONBinary{JSONB_STRING, 0x05, 'a'}, ""},
+		{"corrupted DECIMAL", opaque(mysql.MYSQL_TYPE_NEWDECIMAL, "\x0a\x00\x81\x3b\x9a\xca\x00"), ""},
+		{"corrupted value", JSONBinary{JSONB_SMALL_ARRAY, 0x01, 0x00, 0x0b, 0x00, JSONB_SMALL_ARRAY, 0x07, 0x00, 0x01, 0x00, 0x08, 0x00}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tt.doc.String())
+		})
+	}
+}
+
+func TestRowsEventJSONAsBinary(t *testing.T) {
+	parser := NewBinlogSyncer(BinlogSyncerConfig{ServerID: 1, RenderJSONAsMySQLText: true, JSONAsBinary: true}).parser
+	parser.format = &FormatDescriptionEvent{EventTypeHeaderLengths: make([]byte, PARTIAL_UPDATE_ROWS_EVENT)}
+	e := parser.newRowsEvent(&EventHeader{EventType: PARTIAL_UPDATE_ROWS_EVENT})
+	e.Table = &TableMapEvent{
+		ColumnType: []byte{mysql.MYSQL_TYPE_JSON, mysql.MYSQL_TYPE_JSON, mysql.MYSQL_TYPE_JSON, mysql.MYSQL_TYPE_JSON},
+		ColumnMeta: []uint16{4, 4, 4, 4},
+	}
+	e.ColumnCount = 4
+
+	// An after image with a document, an empty value, a NULL and a partial
+	// update: JSON_REPLACE(c4, '$.a', 1).
+	data := []byte{
+		0x01, 0x08, // value_options: PARTIAL_JSON; the fourth column is partial
+		0x04, // the third column is NULL
+		0x03, 0x00, 0x00, 0x00, JSONB_INT16, 0x01, 0x00,
+		0x00, 0x00, 0x00, 0x00,
+		0x09, 0x00, 0x00, 0x00, byte(JsonDiffOperationReplace), 0x03, '$', '.', 'a', 0x03, JSONB_INT16, 0x01, 0x00,
+	}
+	n, err := e.decodeImage(data, []byte{0x0f}, EnumRowImageTypeUpdateAI)
+	require.NoError(t, err)
+	require.Len(t, data, n)
+	require.Equal(t, []any{
+		JSONBinary{JSONB_INT16, 0x01, 0x00},
+		[]byte{},
+		nil,
+		JsonDiffs{{Op: JsonDiffOperationReplace, Path: "$.a", Value: "1"}},
+	}, e.Rows[0])
+
+	// Appending to the document does not write into the next column.
+	doc := e.Rows[0][0].(JSONBinary)
+	require.Equal(t, len(doc), cap(doc))
+
+	var out strings.Builder
+	e.Dump(&out)
+	require.Contains(t, out.String(), "0:\"1\"\n1:\"\"\n2:<nil>\n3:json_diff(op:Replace path:$.a value:1)\n")
+}
+
 func TestJSONPartialBinaryInvalidValue(t *testing.T) {
 	for _, tc := range []struct {
 		value []byte
@@ -890,6 +966,7 @@ func FuzzJSONBinaryDecode(f *testing.F) {
 			{&RowsEvent{}, 16},
 			{&RowsEvent{renderJSONAsMySQLText: true}, 16},
 			{&RowsEvent{useDecimal: true, useFloatWithTrailingZero: true}, 128},
+			{&RowsEvent{jsonAsBinary: true}, 16},
 		} {
 			e := tt.e
 			e.eventType = WRITE_ROWS_EVENTv2
@@ -899,7 +976,13 @@ func FuzzJSONBinaryDecode(f *testing.F) {
 			if err := e.DecodeData(0, row); err != nil {
 				continue
 			}
-			out, _ := e.Rows[0][0].(string)
+			var out string
+			switch v := e.Rows[0][0].(type) {
+			case string:
+				out = v
+			case JSONBinary:
+				out = v.String()
+			}
 			// In uint64, so that it cannot overflow where int has 32 bits.
 			if uint64(len(out)) > uint64(tt.ratio)*uint64(len(doc))+16 {
 				t.Fatalf("%d bytes of JSON from a %d-byte document", len(out), len(doc))

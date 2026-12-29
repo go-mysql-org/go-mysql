@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -994,7 +995,7 @@ const RowsEventStmtEndFlag = 0x01
 //   - mysql.MYSQL_TYPE_VARCHAR: string
 //   - mysql.MYSQL_TYPE_VAR_STRING: string
 //   - mysql.MYSQL_TYPE_STRING: string
-//   - mysql.MYSQL_TYPE_JSON: string / []byte / replication.JsonDiffs
+//   - mysql.MYSQL_TYPE_JSON: string / replication.JSONBinary / []byte / replication.JsonDiffs
 //   - mysql.MYSQL_TYPE_GEOMETRY: []byte
 //   - mysql.MYSQL_TYPE_VECTOR: []byte
 //
@@ -1007,12 +1008,13 @@ const RowsEventStmtEndFlag = 0x01
 // signed maximum of its column type comes back as a negative number.
 //
 // The string and []byte values of CHAR, VARCHAR, BINARY, VARBINARY, TEXT,
-// BLOB, GEOMETRY and VECTOR columns are not copies: they share memory with
-// the buffer the rows were decoded from, which is [BinlogEvent.RawData]
-// except for a MariaDB compressed rows event. Treat that buffer and these
-// values as read-only. Keeping one value keeps the whole buffer in memory,
-// and for an event inside a [TransactionPayloadEvent] the whole decompressed
-// payload; copy the value with [strings.Clone] or [bytes.Clone] to avoid that.
+// BLOB, GEOMETRY and VECTOR columns, and [JSONBinary] values, are not copies:
+// they share memory with the buffer the rows were decoded from, which is
+// [BinlogEvent.RawData] except for a MariaDB compressed rows event. Treat that
+// buffer and these values as read-only. Keeping one value keeps the whole
+// buffer in memory, and for an event inside a [TransactionPayloadEvent] the
+// whole decompressed payload; copy the value with [strings.Clone] or
+// [bytes.Clone] to avoid that.
 type RowsEvent struct {
 	// 0, 1, 2
 	Version int
@@ -1069,6 +1071,7 @@ type RowsEvent struct {
 	useDecimal               bool
 	useFloatWithTrailingZero bool
 	renderJSONAsMySQLText    bool
+	jsonAsBinary             bool
 	ignoreJSONDecodeErr      bool
 }
 
@@ -1263,6 +1266,9 @@ func (e *RowsEvent) DecodeData(pos int, data []byte) (err2 error) {
 		}
 		pos = 0
 	}
+	// Without spare capacity, a length in the data that is too long cannot
+	// read what follows the event in its buffer.
+	data = slices.Clip(data)
 
 	// Rows_log_event::print_verbose()
 
@@ -1678,6 +1684,8 @@ func (e *RowsEvent) decodeValue(data []byte, tp byte, meta uint16, isPartial boo
 			   In our implementation (go-mysql) for backward compatibility we prefer return empty slice.
 			*/
 			v = []byte{}
+		} else if e.jsonAsBinary {
+			v = JSONBinary(data[meta:n:n])
 		} else {
 			var d []byte
 			d, err = e.decodeJSONBinary(data[meta:n])
@@ -1738,6 +1746,10 @@ func decodeDecimalDecompressValue(compIndx int, data []byte, mask uint8) (size i
 	return size, value
 }
 
+// maxDecimalGroup is the largest value of the 4 bytes that hold
+// digitsPerInteger digits.
+const maxDecimalGroup = 999999999
+
 var zeros = [digitsPerInteger]byte{48, 48, 48, 48, 48, 48, 48, 48, 48}
 
 func decodeDecimal(data []byte, precision int, decimals int, useDecimal bool) (any, int, error) {
@@ -1782,6 +1794,9 @@ func decodeDecimal(data []byte, precision int, decimals int, useDecimal bool) (a
 
 	for range uncompIntegral {
 		value = binary.BigEndian.Uint32(data[pos:]) ^ mask
+		if value > maxDecimalGroup {
+			return nil, 0, errors.New("invalid decimal: 4 bytes with more than 9 digits")
+		}
 		pos += 4
 		if zeroLeading {
 			if value != 0 {
@@ -1804,6 +1819,9 @@ func decodeDecimal(data []byte, precision int, decimals int, useDecimal bool) (a
 
 		for range uncompFractional {
 			value = binary.BigEndian.Uint32(data[pos:]) ^ mask
+			if value > maxDecimalGroup {
+				return nil, 0, errors.New("invalid decimal: 4 bytes with more than 9 digits")
+			}
 			pos += 4
 			toWrite := strconv.FormatUint(uint64(value), 10)
 			res.Write(zeros[:digitsPerInteger-len(toWrite)])
@@ -2112,7 +2130,7 @@ func (e *RowsEvent) Dump(w io.Writer) {
 		fmt.Fprintf(w, "--\n")
 		for j, d := range rows {
 			switch dt := d.(type) {
-			case []byte:
+			case []byte, JSONBinary: // %q quotes the text of a JSONBinary
 				fmt.Fprintf(w, "%d:%q\n", j, dt)
 			case JsonDiffs:
 				fmt.Fprintf(w, "%d:%s\n", j, dt)
