@@ -72,6 +72,12 @@ func (e *EventError) Unwrap() error {
 	return e.err
 }
 
+// errEventTruncated returns the error for an event that ends inside the named
+// field, or whose field is longer than the rest of the event.
+func errEventTruncated(event, field string) error {
+	return fmt.Errorf("%s: truncated %s: %w", event, field, io.ErrUnexpectedEOF)
+}
+
 type EventHeader struct {
 	Timestamp uint32
 	EventType EventType
@@ -209,6 +215,9 @@ type FormatDescriptionEvent struct {
 
 func (e *FormatDescriptionEvent) Decode(data []byte) error {
 	pos := 0
+	if len(data) < 2+50+4+1 {
+		return errEventTruncated("FormatDescriptionEvent", "post-header")
+	}
 	e.Version = binary.LittleEndian.Uint16(data[pos:])
 	pos += 2
 
@@ -239,6 +248,9 @@ func (e *FormatDescriptionEvent) Decode(data []byte) error {
 
 	if calcVersionProduct(e.ServerVersion) >= checksumProduct {
 		// here, the last 5 bytes is 1 byte check sum alg type and 4 byte checksum if exists
+		if len(data)-pos < 5 {
+			return errEventTruncated("FormatDescriptionEvent", "checksum algorithm")
+		}
 		e.ChecksumAlgorithm = BinlogChecksum(data[len(data)-5])
 		e.EventTypeHeaderLengths = data[pos : len(data)-5]
 	} else {
@@ -264,6 +276,9 @@ type RotateEvent struct {
 }
 
 func (e *RotateEvent) Decode(data []byte) error {
+	if len(data) < 8 {
+		return errEventTruncated("RotateEvent", "position")
+	}
 	e.Position = binary.LittleEndian.Uint64(data[0:])
 	e.NextLogName = data[8:]
 
@@ -384,6 +399,9 @@ type XIDEvent struct {
 }
 
 func (e *XIDEvent) Decode(data []byte) error {
+	if len(data) < 8 {
+		return errEventTruncated("XIDEvent", "XID")
+	}
 	e.XID = binary.LittleEndian.Uint64(data)
 	return nil
 }
@@ -413,6 +431,9 @@ type QueryEvent struct {
 
 func (e *QueryEvent) Decode(data []byte) error {
 	pos := 0
+	if len(data) < 4+4+1+2+2 {
+		return errEventTruncated("QueryEvent", "post-header")
+	}
 
 	e.SlaveProxyID = binary.LittleEndian.Uint32(data[pos:])
 	pos += 4
@@ -429,9 +450,16 @@ func (e *QueryEvent) Decode(data []byte) error {
 	statusVarsLength := binary.LittleEndian.Uint16(data[pos:])
 	pos += 2
 
+	if len(data)-pos < int(statusVarsLength) {
+		return errEventTruncated("QueryEvent", "status vars")
+	}
 	e.StatusVars = data[pos : pos+int(statusVarsLength)]
 	pos += int(statusVarsLength)
 
+	// schemaLength does not count the 0x00 after the schema
+	if len(data)-pos < int(schemaLength)+1 {
+		return errEventTruncated("QueryEvent", "schema")
+	}
 	e.Schema = data[pos : pos+int(schemaLength)]
 	pos += int(schemaLength)
 
@@ -488,6 +516,9 @@ type GTIDEvent struct {
 
 func (e *GTIDEvent) Decode(data []byte) error {
 	pos := 0
+	if len(data) < 1+SidLength+8 {
+		return errEventTruncated("GTIDEvent", "post-header")
+	}
 	e.CommitFlag = data[pos]
 	pos++
 	e.SID = data[pos : pos+SidLength]
@@ -511,6 +542,9 @@ func (e *GTIDEvent) Decode(data []byte) error {
 			pos += 7
 			if (e.ImmediateCommitTimestamp & (uint64(1) << 55)) != 0 {
 				// If the most significant bit set, another 7 byte follows representing OriginalCommitTimestamp
+				if len(data)-pos < 7 {
+					return errEventTruncated("GTIDEvent", "original commit timestamp")
+				}
 				e.ImmediateCommitTimestamp &= ^(uint64(1) << 55)
 				e.OriginalCommitTimestamp = mysql.FixedLengthInt(data[pos : pos+7])
 				pos += 7
@@ -524,7 +558,11 @@ func (e *GTIDEvent) Decode(data []byte) error {
 				return nil
 			}
 			var n int
-			e.TransactionLength, _, n = mysql.LengthEncodedInt(data[pos:])
+			var ok bool
+			e.TransactionLength, n, ok = readLengthEncodedInt(data[pos:])
+			if !ok {
+				return errEventTruncated("GTIDEvent", "transaction length")
+			}
 			pos += n
 
 			// IMMEDIATE_SERVER_VERSION_LENGTH = 4
@@ -537,6 +575,9 @@ func (e *GTIDEvent) Decode(data []byte) error {
 			pos += 4
 			if (e.ImmediateServerVersion & (uint32(1) << 31)) != 0 {
 				// If the most significant bit set, another 4 byte follows representing OriginalServerVersion
+				if len(data)-pos < 4 {
+					return errEventTruncated("GTIDEvent", "original server version")
+				}
 				e.ImmediateServerVersion &= ^(uint32(1) << 31)
 				e.OriginalServerVersion = binary.LittleEndian.Uint32(data[pos:])
 				// pos += 4
@@ -672,6 +713,7 @@ func (e *GtidTaggedLogEvent) Decode(data []byte) error {
 				},
 				{
 					Name:     "commit_group_ticket",
+					Type:     &serialization.FieldUintVar{},
 					Optional: true,
 				},
 			},
@@ -681,6 +723,13 @@ func (e *GtidTaggedLogEvent) Decode(data []byte) error {
 	err := serialization.Unmarshal(data, &msg)
 	if err != nil {
 		return err
+	}
+	// Unmarshal skips a field that is not in the data. MySQL always writes the
+	// fields that are not optional.
+	for _, f := range msg.Format.Fields {
+		if f.Skipped && !f.Optional {
+			return fmt.Errorf("GtidTaggedLogEvent: missing field %s", f.Name)
+		}
 	}
 
 	f, err := msg.GetFieldByName("gtid_flags")
@@ -801,7 +850,7 @@ func (e *GtidTaggedLogEvent) Decode(data []byte) error {
 		return errors.New("failed to get transaction_length field")
 	}
 
-	// TODO: add and test commit_group_ticket
+	// TODO: expose commit_group_ticket
 
 	return nil
 }
@@ -813,6 +862,9 @@ type BeginLoadQueryEvent struct {
 
 func (e *BeginLoadQueryEvent) Decode(data []byte) error {
 	pos := 0
+	if len(data) < 4 {
+		return errEventTruncated("BeginLoadQueryEvent", "file ID")
+	}
 
 	e.FileID = binary.LittleEndian.Uint32(data[pos:])
 	pos += 4
@@ -842,6 +894,9 @@ type ExecuteLoadQueryEvent struct {
 
 func (e *ExecuteLoadQueryEvent) Decode(data []byte) error {
 	pos := 0
+	if len(data) < 4+4+1+2+2+4+4+4+1 {
+		return errEventTruncated("ExecuteLoadQueryEvent", "post-header")
+	}
 
 	e.SlaveProxyID = binary.LittleEndian.Uint32(data[pos:])
 	pos += 4
@@ -936,6 +991,9 @@ func (e *MariadbGTIDEvent) IsGroupCommit() bool {
 
 func (e *MariadbGTIDEvent) Decode(data []byte) error {
 	pos := 0
+	if len(data) < 8+4+1 {
+		return errEventTruncated("MariadbGTIDEvent", "post-header")
+	}
 	e.GTID.SequenceNumber = binary.LittleEndian.Uint64(data)
 	pos += 8
 	e.GTID.DomainID = binary.LittleEndian.Uint32(data[pos:])
@@ -944,6 +1002,9 @@ func (e *MariadbGTIDEvent) Decode(data []byte) error {
 	pos++
 
 	if (e.Flags & BINLOG_MARIADB_FL_GROUP_COMMIT_ID) > 0 {
+		if len(data)-pos < 8 {
+			return errEventTruncated("MariadbGTIDEvent", "commit ID")
+		}
 		e.CommitID = binary.LittleEndian.Uint64(data[pos:])
 	}
 
@@ -967,10 +1028,19 @@ type MariadbGTIDListEvent struct {
 
 func (e *MariadbGTIDListEvent) Decode(data []byte) error {
 	pos := 0
+	if len(data) < 4 {
+		return errEventTruncated("MariadbGTIDListEvent", "GTID count")
+	}
 	v := binary.LittleEndian.Uint32(data[pos:])
 	pos += 4
 
 	count := v & uint32((1<<28)-1)
+
+	// Check the count before the allocation: a corrupt one asks for up to 4 GiB.
+	// A GTID is 16 bytes: domain ID (4), server ID (4), sequence number (8).
+	if int(count) > (len(data)-pos)/16 {
+		return errEventTruncated("MariadbGTIDListEvent", fmt.Sprintf("list of %d GTIDs", count))
+	}
 
 	e.GTIDs = make([]mysql.MariadbGTID, count)
 
@@ -997,6 +1067,9 @@ type IntVarEvent struct {
 }
 
 func (i *IntVarEvent) Decode(data []byte) error {
+	if len(data) < 1+8 {
+		return errEventTruncated("IntVarEvent", "value")
+	}
 	i.Type = IntVarEventType(data[0])
 	i.Value = binary.LittleEndian.Uint64(data[1:])
 	return nil
@@ -1036,19 +1109,28 @@ func (h *HeartbeatEvent) Decode(data []byte) error {
 			switch data[pos] {
 			case OTW_HB_LOG_FILENAME_FIELD:
 				pos++
+				if pos >= len(data) || int(data[pos]) > len(data)-pos-1 {
+					return errEventTruncated("HeartbeatEvent", "filename")
+				}
 				nameLength := int(data[pos])
 				pos++
 				h.Filename = string(data[pos : pos+nameLength])
 				pos += nameLength
 			case OTW_HB_LOG_POSITION_FIELD:
 				pos++
+				if pos >= len(data) || int(data[pos]) > len(data)-pos-1 {
+					return errEventTruncated("HeartbeatEvent", "offset")
+				}
 				offsetLength := int(data[pos])
 				pos++
-				var n int
-				h.Offset, _, n = mysql.LengthEncodedInt(data[pos : pos+offsetLength])
+				offset, n, ok := readLengthEncodedInt(data[pos : pos+offsetLength])
+				if !ok {
+					return errEventTruncated("HeartbeatEvent", "offset")
+				}
 				if n != offsetLength {
 					return errors.New("failed to read binary log offset")
 				}
+				h.Offset = offset
 				pos += offsetLength
 			case OTW_HB_HEADER_END_MARK:
 				pos++

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -43,6 +44,211 @@ func TestMariadbGTIDListEvent(t *testing.T) {
 		require.Equal(t, uint32(2+3*i), ev.GTIDs[i].ServerID)
 		require.Equal(t, uint64(3+3*i), ev.GTIDs[i].SequenceNumber)
 	}
+}
+
+// TestMariadbGTIDListEventCount checks that a count above the GTIDs in the
+// event gives an error before the list is allocated.
+func TestMariadbGTIDListEventCount(t *testing.T) {
+	ev := MariadbGTIDListEvent{}
+	err := ev.Decode([]byte{2, 0, 0, 0})
+	require.EqualError(t, err, "MariadbGTIDListEvent: truncated list of 2 GTIDs: unexpected EOF")
+	require.Nil(t, ev.GTIDs)
+}
+
+// wholeEvents has an event of each type whose decoder reads fixed-size fields,
+// except GTID_TAGGED_LOG_EVENT, which TestGtidTaggedLogEvent covers.
+var wholeEvents = []struct {
+	eventType EventType
+	data      []byte
+	want      Event
+	// decodes returns whether the event still decodes when cut to n bytes; nil
+	// if it never does.
+	decodes func(n int) bool
+}{
+	{
+		eventType: FORMAT_DESCRIPTION_EVENT,
+		data:      eventErrorFDE[EventHeaderSize:],
+		want: &FormatDescriptionEvent{
+			Version: 4, ServerVersion: "5.7.22-log", CreateTimestamp: 0x63726164, EventHeaderLength: 19,
+			EventTypeHeaderLengths: eventErrorFDE[EventHeaderSize+57 : len(eventErrorFDE)-5],
+			ChecksumAlgorithm:      BINLOG_CHECKSUM_ALG_CRC32,
+		},
+		decodes: func(n int) bool { return n >= 57+5 },
+	},
+	{
+		eventType: ROTATE_EVENT,
+		data:      []byte("\x04\x00\x00\x00\x00\x00\x00\x00binlog.000002"),
+		want:      &RotateEvent{Position: 4, NextLogName: []byte("binlog.000002")},
+		decodes:   func(n int) bool { return n >= 8 },
+	},
+	{
+		eventType: QUERY_EVENT,
+		data:      []byte("\x01\x00\x00\x00\x02\x00\x00\x00\x04\x03\x00\x02\x00\x05\x06test\x00BEGIN"),
+		want: &QueryEvent{
+			SlaveProxyID: 1, ExecutionTime: 2, ErrorCode: 3,
+			StatusVars: []byte{5, 6}, Schema: []byte("test"), Query: []byte("BEGIN"),
+		},
+		decodes: func(n int) bool { return n >= 13+2+4+1 },
+	},
+	{
+		eventType: XID_EVENT,
+		data:      []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		want:      &XIDEvent{XID: 0x0807060504030201},
+	},
+	{
+		eventType: INTVAR_EVENT,
+		data:      []byte{2, 23, 0, 0, 0, 0, 0, 0, 0},
+		want:      &IntVarEvent{Type: INSERT_ID, Value: 23},
+	},
+	{
+		eventType: BEGIN_LOAD_QUERY_EVENT,
+		data:      []byte("\x07\x00\x00\x001,2\n"),
+		want:      &BeginLoadQueryEvent{FileID: 7, BlockData: []byte("1,2\n")},
+		decodes:   func(n int) bool { return n >= 4 },
+	},
+	{
+		eventType: EXECUTE_LOAD_QUERY_EVENT,
+		data: []byte("\x01\x00\x00\x00\x02\x00\x00\x00\x03\x04\x00\x05\x00" +
+			"\x06\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00\x09" + "\x00\x00\x00\x00\x00abc\x00LOAD DATA"),
+		want: &ExecuteLoadQueryEvent{
+			SlaveProxyID: 1, ExecutionTime: 2, SchemaLength: 3, ErrorCode: 4, StatusVars: 5,
+			FileID: 6, StartPos: 7, EndPos: 8, DupHandlingFlags: 9,
+		},
+		// The decoder does not read the status vars, the schema and the query.
+		decodes: func(n int) bool { return n >= 26 },
+	},
+	{
+		eventType: ROWS_QUERY_EVENT,
+		data:      []byte("\x08SELECT 1"),
+		want:      &RowsQueryEvent{Query: []byte("SELECT 1")},
+		decodes:   func(n int) bool { return n >= 1 },
+	},
+	{
+		// both optional fields (original commit timestamp and server version)
+		eventType: GTID_EVENT,
+		data: []byte("\x01" + "0123456789abcdef" + "\x03\x00\x00\x00\x00\x00\x00\x00" +
+			"\x02" + "\x04\x00\x00\x00\x00\x00\x00\x00" + "\x05\x00\x00\x00\x00\x00\x00\x00" +
+			"\x06\x00\x00\x00\x00\x00\x80" + "\x07\x00\x00\x00\x00\x00\x00" +
+			"\xfc\x00\x01" + "\x08\x00\x00\x80" + "\x09\x00\x00\x00"),
+		want: &GTIDEvent{
+			CommitFlag: 1, SID: []byte("0123456789abcdef"), GNO: 3, LastCommitted: 4, SequenceNumber: 5,
+			ImmediateCommitTimestamp: 6, OriginalCommitTimestamp: 7, TransactionLength: 256,
+			ImmediateServerVersion: 8, OriginalServerVersion: 9,
+		},
+		// Older servers end the event after the GNO (25 bytes), the logical
+		// timestamps (42), the commit timestamps (56) or the transaction length
+		// (59). A cut inside the logical timestamps, the immediate commit timestamp
+		// or the immediate server version decodes like such an event.
+		decodes: func(n int) bool { return n >= 25 && n < 49 || n == 56 || n >= 59 && n < 63 },
+	},
+	{
+		eventType: HEARTBEAT_LOG_EVENT_V2,
+		data:      []byte("\x01\x0dbinlog.000001\x02\x04\xfd\xbb\xaf\x27\x00"),
+		want:      &HeartbeatEvent{Version: 2, Filename: "binlog.000001", Offset: 2600891},
+		// Whole fields decode.
+		decodes: func(n int) bool { return n == 0 || n == 15 || n == 21 },
+	},
+	{
+		eventType: MARIADB_GTID_EVENT,
+		data:      []byte{1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, BINLOG_MARIADB_FL_GROUP_COMMIT_ID, 3, 0, 0, 0, 0, 0, 0, 0},
+		want: &MariadbGTIDEvent{
+			GTID:  mysql.MariadbGTID{DomainID: 2, SequenceNumber: 1},
+			Flags: BINLOG_MARIADB_FL_GROUP_COMMIT_ID, CommitID: 3,
+		},
+	},
+	{
+		// a flag in the upper 4 bits of the count
+		eventType: MARIADB_GTID_LIST_EVENT,
+		data:      []byte{2, 0, 0, 0x10, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0},
+		want: &MariadbGTIDListEvent{GTIDs: []mysql.MariadbGTID{
+			{DomainID: 1, ServerID: 2, SequenceNumber: 3},
+			{DomainID: 4, ServerID: 5, SequenceNumber: 6},
+		}},
+	},
+}
+
+// parseEventBody parses an event without a checksum from its type and body. It
+// leaves a TRANSACTION_PAYLOAD_EVENT compressed, because a few bytes of zstd can
+// declare gigabytes of content.
+func parseEventBody(eventType EventType, data []byte) (Event, error) {
+	p := NewBinlogParser()
+	p.SetDeferTransactionPayloadDecoding(true)
+	// Post-header lengths of 10 bytes: 6-byte table ids.
+	p.format = &FormatDescriptionEvent{EventTypeHeaderLengths: bytes.Repeat([]byte{10}, 255)}
+	return p.parseEvent(&EventHeader{EventType: eventType}, data, data)
+}
+
+// TestParseEventTruncated cuts events at every byte, with and without capacity
+// past the cut. The event must give an error unless decodes allows the cut.
+func TestParseEventTruncated(t *testing.T) {
+	for _, tc := range wholeEvents {
+		t.Run(tc.eventType.String(), func(t *testing.T) {
+			ev, err := parseEventBody(tc.eventType, tc.data)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, ev)
+
+			for n := range tc.data {
+				for _, data := range [][]byte{tc.data[:n], tc.data[:n:n]} {
+					_, err := parseEventBody(tc.eventType, data)
+					if tc.decodes != nil && tc.decodes(n) {
+						require.NoError(t, err, "cut to %d bytes", n)
+					} else {
+						require.ErrorIs(t, err, io.ErrUnexpectedEOF, "cut to %d bytes", n)
+					}
+				}
+			}
+		})
+	}
+}
+
+// taggedGTIDEvent is a GTID_TAGGED_LOG_EVENT from MySQL 9.2, also used in the
+// serialization package.
+var taggedGTIDEvent = []byte{
+	0x2, 0x76, 0x0, 0x0, 0x2, 0x2, 0x25, 0x2, 0xdc, 0xf0, 0x9, 0x2, 0x30, 0xf9, 0x3, 0x22, 0xbd, 0x3,
+	0xad, 0x2, 0x21, 0x2, 0x44, 0x44, 0x5a, 0x68, 0x51, 0x3, 0x22, 0x4, 0x4, 0x6, 0xc, 0x66, 0x6f, 0x6f, 0x62,
+	0x61, 0x7a, 0x8, 0x0, 0xa, 0x4, 0xc, 0x7f, 0x15, 0x83, 0x22, 0x2d, 0x5c, 0x2e, 0x6, 0x10, 0x49, 0x3, 0x12,
+	0xc3, 0x2, 0xb,
+}
+
+func TestGtidTaggedLogEvent(t *testing.T) {
+	want := &GtidTaggedLogEvent{GTIDEvent{
+		CommitFlag: 1, SID: []byte{0x89, 0x6e, 0x78, 0x82, 0x18, 0xfe, 0x11, 0xef, 0xab, 0x88, 0x22, 0x22, 0x2d, 0x34, 0xd4, 0x11},
+		Tag: mysql.NewTag("foobaz"), GNO: 1, SequenceNumber: 1,
+		ImmediateCommitTimestamp: 1739823289369365, OriginalCommitTimestamp: 1739823289369365,
+		TransactionLength: 210, ImmediateServerVersion: 90200, OriginalServerVersion: 90200,
+	}}
+	ev, err := parseEventBody(GTID_TAGGED_LOG_EVENT, taggedGTIDEvent)
+	require.NoError(t, err)
+	require.Equal(t, want, ev)
+
+	// with a commit_group_ticket (field 11) of 5
+	withTicket := append(slices.Clip(taggedGTIDEvent), 11<<1, 5<<1)
+	withTicket[1] = uint8(len(withTicket) << 1)
+	ev, err = parseEventBody(GTID_TAGGED_LOG_EVENT, withTicket)
+	require.NoError(t, err)
+	require.Equal(t, want, ev)
+
+	for _, data := range [][]byte{taggedGTIDEvent, withTicket} {
+		for n := range data {
+			_, err := parseEventBody(GTID_TAGGED_LOG_EVENT, data[:n])
+			require.Error(t, err, "%d of %d bytes", n, len(data))
+		}
+	}
+
+	// an event of 3 bytes without fields
+	_, err = parseEventBody(GTID_TAGGED_LOG_EVENT, []byte{2, 3 << 1, 0})
+	require.ErrorContains(t, err, "GtidTaggedLogEvent: missing field gtid_flags")
+}
+
+// FuzzParseEvent checks that the parser does not panic on any event type.
+func FuzzParseEvent(f *testing.F) {
+	for _, tc := range wholeEvents {
+		f.Add(uint8(tc.eventType), tc.data)
+	}
+	f.Add(uint8(GTID_TAGGED_LOG_EVENT), taggedGTIDEvent)
+	f.Fuzz(func(t *testing.T, eventType uint8, data []byte) {
+		_, _ = parseEventBody(EventType(eventType), data) // errors are acceptable
+	})
 }
 
 func TestMariadbGTIDEvent(t *testing.T) {
@@ -275,6 +481,19 @@ func TestHeartbeatEvent(t *testing.T) {
 			require.Equal(t, tc.hbEvent, e)
 		}
 	}
+}
+
+// TestHeartbeatEventOffset checks offsets that do not fit the length in front of
+// them.
+func TestHeartbeatEventOffset(t *testing.T) {
+	for _, data := range [][]byte{{2, 0}, {2, 1, 0xfc}, {2, 1, 0xfd}, {2, 2, 0xfc, 1}, {2, 8, 0xfe, 1, 2, 3, 4, 5, 6, 7}} {
+		for _, data := range [][]byte{data, append(slices.Clip(data), 0, 0, 0)} {
+			e := HeartbeatEvent{Version: 2}
+			require.ErrorIs(t, e.Decode(data), io.ErrUnexpectedEOF, "% x", data)
+		}
+	}
+	e := HeartbeatEvent{Version: 2}
+	require.EqualError(t, e.Decode([]byte{2, 2, 1, 0}), "failed to read binary log offset")
 }
 
 func TestEventErrorOmitsData(t *testing.T) {

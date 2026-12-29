@@ -2147,6 +2147,9 @@ type RowsQueryEvent struct {
 }
 
 func (e *RowsQueryEvent) Decode(data []byte) error {
+	if len(data) < 1 {
+		return errEventTruncated("RowsQueryEvent", "length")
+	}
 	// ignore length byte 1
 	e.Query = data[1:]
 	return nil

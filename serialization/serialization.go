@@ -198,10 +198,19 @@ func (f FieldString) String() string {
 func Unmarshal(data []byte, v any) error {
 	switch m := v.(type) {
 	case *Message:
+		if len(data) < 1 {
+			return errors.New("message truncated, expected at least one byte")
+		}
 		m.Version = data[0] >> 1
 		err := Unmarshal(data[1:], &m.Format)
 		if err != nil {
 			return err
+		}
+		// The size includes the version. Without this check, a message that ends
+		// between two fields looks like one that skips the rest.
+		// TODO: read sizes over 127, which take more than one byte.
+		if int(m.Format.Size) > len(data) {
+			return fmt.Errorf("message truncated, expected %d bytes, got %d", m.Format.Size, len(data))
 		}
 		if m.fieldIndex == nil {
 			m.fieldIndex = make(map[string]uint8, len(m.Format.Fields))
@@ -210,6 +219,9 @@ func Unmarshal(data []byte, v any) error {
 			m.fieldIndex[field.Name] = field.ID
 		}
 	case *Format:
+		if len(data) < 2 {
+			return errors.New("format truncated, expected at least two bytes")
+		}
 		pos := uint64(0)
 		m.Size = data[pos] >> 1
 		pos++
