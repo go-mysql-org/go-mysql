@@ -58,6 +58,7 @@ func TestReplicationDelay(t *testing.T) {
 		{replication.MARIADB_GTID_LIST_EVENT, 0, 5},
 		{replication.MARIADB_GTID_LIST_EVENT, yesterday, 5},
 		{replication.MARIADB_BINLOG_CHECKPOINT_EVENT, yesterday, 5},
+		{replication.MARIADB_START_ENCRYPTION_EVENT, yesterday, 5},
 	}
 
 	for _, tt := range tests {

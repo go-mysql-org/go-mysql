@@ -275,6 +275,7 @@ func (c *Canal) updateReplicationDelay(ev *replication.BinlogEvent) {
 	switch ev.Header.EventType {
 	case replication.FORMAT_DESCRIPTION_EVENT, replication.PREVIOUS_GTIDS_EVENT,
 		replication.MARIADB_GTID_LIST_EVENT, replication.MARIADB_BINLOG_CHECKPOINT_EVENT,
+		replication.MARIADB_START_ENCRYPTION_EVENT,
 		replication.ROTATE_EVENT, replication.STOP_EVENT:
 		// These are about the binlog file itself. After a reconnect they can be
 		// days old, even if there is no change left to read.
