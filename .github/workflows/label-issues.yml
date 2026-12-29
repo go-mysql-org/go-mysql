@@ -1,4 +1,4 @@
-name: Label issues by title prefix
+name: Label issues by title
 
 on:
   issues:
@@ -22,20 +22,26 @@ jobs:
           NUMBER: ${{ github.event.issue.number }}
           TITLE: ${{ github.event.issue.title }}
         run: |
-          # Matches titles like "replication: ..." and "mysql,client: ..."
-          [[ "$TITLE" == *": "* ]] || exit 0
-
           args=()
-          IFS=',/' read -ra parts <<< "${TITLE%%: *}"
-          for part in "${parts[@]}"; do
-            part="${part# }"
-            # Keep the labels in sync with .github/labeler.yml
-            case "${part,,}" in
-              canal|client|driver|mysql|replication|server)
-                args+=(-f "labels[]=${part,,}")
-                ;;
-            esac
-          done
+
+          # Matches titles like "replication: ..." and "mysql,client: ..."
+          if [[ "$TITLE" == *": "* ]]; then
+            IFS=',/' read -ra parts <<< "${TITLE%%: *}"
+            for part in "${parts[@]}"; do
+              part="${part# }"
+              # Keep the labels in sync with .github/labeler.yml
+              case "${part,,}" in
+                canal|client|driver|mysql|replication|server)
+                  args+=(-f "labels[]=${part,,}")
+                  ;;
+              esac
+            done
+          fi
+
+          # Matches anywhere in the title, including names like MariadbGTIDSet
+          if [[ "${TITLE,,}" == *mariadb* ]]; then
+            args+=(-f "labels[]=mariadb")
+          fi
 
           if [ "${#args[@]}" -gt 0 ]; then
             gh api "repos/$REPO/issues/$NUMBER/labels" "${args[@]}"
