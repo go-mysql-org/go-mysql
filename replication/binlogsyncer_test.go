@@ -10,10 +10,12 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-mysql-org/go-mysql/client"
@@ -127,6 +129,54 @@ func TestCloseUnblocksWhenSetReadDeadlineFails(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close hung when SetReadDeadline refused a deadline")
 	}
+}
+
+// TestCloseDuringRetrySync checks that Close does not deadlock with a stream
+// that calls retrySync while Close waits for it, and that neither retrySync nor
+// StartSyncGTID changes the GTID state of the stream then.
+func TestCloseDuringRetrySync(t *testing.T) {
+	var buf bytes.Buffer
+	b := NewBinlogSyncer(BinlogSyncerConfig{
+		ServerID: 1,
+		Logger:   slog.New(slog.NewTextHandler(&buf, nil)),
+	})
+	gset, err := mysql.ParseMysqlGTIDSet("de278ad0-2106-11e4-9f8e-6edd0ca20947:1-2")
+	require.NoError(t, err)
+	prevEvent := &GTIDEvent{}
+	b.running = true
+	b.prevGset, b.currGset, b.prevMySQLGTIDEvent = gset, gset, prevEvent
+
+	// Mimic an onStream that has not noticed yet that Close canceled the syncer.
+	var ended atomic.Bool
+	b.wg.Go(func() {
+		<-b.ctx.Done()
+		assert.Equal(t, ErrSyncClosed, b.retrySync())
+		_, err := b.StartSyncGTID(&mysql.MysqlGTIDSet{})
+		assert.Equal(t, ErrSyncClosed, err)
+		assert.Same(t, gset, b.prevGset)
+		assert.Same(t, gset, b.currGset)
+		assert.Same(t, prevEvent, b.prevMySQLGTIDEvent)
+
+		time.Sleep(50 * time.Millisecond) // let a Close that does not wait return
+		ended.Store(true)
+	})
+
+	closed := make(chan bool, 2)
+	for range cap(closed) {
+		go func() {
+			b.Close()
+			closed <- ended.Load()
+		}()
+	}
+	for range cap(closed) {
+		select {
+		case ok := <-closed:
+			require.True(t, ok, "Close returned before the stream ended")
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close hangs")
+		}
+	}
+	require.Equal(t, 1, strings.Count(buf.String(), "syncer is closing"))
 }
 
 // TestHandleEventAndACKPayloadInnerGSet verifies XID/Query events decoded from
