@@ -2,6 +2,7 @@ package canal
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 	"time"
@@ -229,6 +230,36 @@ func TestHandleEventDDLClearsTableCache(t *testing.T) {
 				require.Contains(t, c.tables, "test.cities")
 				require.Contains(t, c.errorTablesGetTime, "test.cities")
 			}
+		})
+	}
+}
+
+// The names can come from a DDL statement, for example in OnTableChanged.
+func TestSetTableCache(t *testing.T) {
+	for _, ignoreTableCase := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ignore_case_%t", ignoreTableCase), func(t *testing.T) {
+			c := newQueryEventCanal(&DummyEventHandler{})
+			c.cfg.DiscardNoMetaRowEvent = true
+			c.ignoreTableCase = ignoreTableCase
+			c.tables = map[string]*schema.Table{}
+			c.errorTablesGetTime = map[string]time.Time{"test.cities": time.Now(), "Test.Cities": time.Now()}
+
+			table := &schema.Table{Schema: "Test", Name: "Cities"}
+			c.SetTableCache([]byte("Test"), []byte("Cities"), table)
+
+			got, err := c.GetTable("Test", "Cities")
+			require.NoError(t, err)
+			require.Same(t, table, got)
+
+			// The rows events have the names in lowercase if the case is ignored.
+			got, err = c.GetTable("test", "cities")
+			if !ignoreTableCase {
+				require.ErrorIs(t, err, schema.ErrMissingTableMeta)
+				return
+			}
+			require.NoError(t, err)
+			require.Same(t, table, got)
+			require.Empty(t, c.errorTablesGetTime)
 		})
 	}
 }

@@ -53,7 +53,16 @@ type Canal struct {
 	excludeTableRegex []*regexp.Regexp
 
 	// ignoreTableCase is whether the server ignores the letter case of database
-	// and table names (lower_case_table_names is not 0).
+	// and table names. lower_case_table_names has 3 possible values:
+	//
+	//	0: names are case-sensitive (default on Linux)
+	//	1: names are stored in lowercase, their case is ignored (default on Windows)
+	//	2: names are stored as given, their case is ignored (default on macOS)
+	//
+	// If the case is ignored, rows events have the names in lowercase, and query
+	// events have them as they were written in the statement.
+	//
+	// See https://dev.mysql.com/doc/refman/9.7/en/identifier-case-sensitivity.html
 	ignoreTableCase bool
 
 	delay atomic.Uint32
@@ -427,12 +436,18 @@ func (c *Canal) ClearTableCache(db []byte, table []byte) {
 
 // SetTableCache sets table cache value for the given table
 func (c *Canal) SetTableCache(db []byte, table []byte, schema *schema.Table) {
-	key := fmt.Sprintf("%s.%s", db, table)
+	keys := []string{fmt.Sprintf("%s.%s", db, table)}
+	if c.ignoreTableCase {
+		// GetTable looks for the names as given, which are lowercase for rows events.
+		keys = append(keys, strings.ToLower(keys[0]))
+	}
 	c.tableLock.Lock()
-	c.tables[key] = schema
-	if c.cfg.DiscardNoMetaRowEvent {
-		// if get table info success, delete this key from errorTablesGetTime
-		delete(c.errorTablesGetTime, key)
+	for _, key := range keys {
+		c.tables[key] = schema
+		if c.cfg.DiscardNoMetaRowEvent {
+			// if get table info success, delete this key from errorTablesGetTime
+			delete(c.errorTablesGetTime, key)
+		}
 	}
 	c.tableLock.Unlock()
 }
