@@ -1,0 +1,367 @@
+name: Fuzz
+
+on:
+  schedule:
+    # Run daily at 03:23 UTC (off-peak minute to avoid top-of-the-hour cron spikes).
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: 'Duration or iteration count per fuzz target (e.g. 3m, 5m, 100000x)'
+        required: false
+        default: '3m'
+        type: string
+      target:
+        description: 'Optional regex to filter targets by <dir>/<FuzzName> (empty = all)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  # Serialize all triggers and refs because runs share the corpus cache and alert Issue.
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: Fuzz
+    # Avoid running scheduled fuzzing on forks, while still allowing manual runs.
+    if: github.event_name != 'schedule' || github.repository == 'go-mysql-org/go-mysql'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+
+      - name: Resolve fuzz corpus cache directory
+        id: go-env
+        run: |
+          set -euo pipefail
+          fuzz_cache="$(go env GOCACHE)/fuzz"
+          mkdir -p "$fuzz_cache"
+          echo "fuzz_cache=${fuzz_cache}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore fuzz corpus cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.go-env.outputs.fuzz_cache }}
+          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ runner.os }}-
+
+      - name: Run fuzz tests
+        id: run-fuzz
+        env:
+          INPUT_FUZZTIME: ${{ inputs.fuzztime }}
+          INPUT_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+
+          # Reserve 15m out of the 90m job timeout for setup, minimization, cache save,
+          # artifact upload, and GitHub Issue reporting.
+          loop_budget_sec=$((75 * 60))
+
+          fuzztime="${INPUT_FUZZTIME:-3m}"
+          if ! [[ "$fuzztime" =~ ^(([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+|[1-9][0-9]*x)$ ]]; then
+            echo "::error::Invalid fuzztime '$fuzztime'. Expected a positive Go duration (e.g. 3m) or positive iteration count (e.g. 100000x)." >&2
+            exit 1
+          fi
+
+          if ! fuzztime_sec=$(python3 - "$fuzztime" <<'PY'
+          import math, re, sys
+
+          s = sys.argv[1]
+          if s.endswith("x"):
+              if int(s[:-1]) <= 0:
+                  sys.exit(2)
+              print(0)
+              sys.exit(0)
+
+          units = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
+          total = sum(float(v) * units[u] for v, u in re.findall(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)", s))
+          if total <= 0:
+              sys.exit(2)
+          print(max(1, math.ceil(total)))
+          PY
+          ); then
+            echo "::error::Invalid fuzztime '$fuzztime': duration and iteration count must be greater than zero." >&2
+            exit 1
+          fi
+          echo "fuzztime=${fuzztime}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p fuzz-failure
+          if ! go test -json -list='^Fuzz' ./... > fuzz-list.json; then
+            cp fuzz-list.json fuzz-failure/fuzz-list.json
+            cat fuzz-list.json >&2
+            {
+              echo "Failed to list/compile fuzz targets via \`go test -json -list='^Fuzz' ./...\`."
+              echo ""
+              echo "Check the workflow logs or uploaded artifact for compiler errors."
+            } > fuzz-failure/report.md
+            echo "failed_targets=discovery/compilation error" >> "$GITHUB_OUTPUT"
+            echo "notify_failure=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          mod=$(go list -m)
+          targets=()
+          while IFS= read -r line; do
+            [ -n "$line" ] && targets+=("$line")
+          done < <(jq -sr --arg mod "$mod" --arg filter "$INPUT_TARGET" '
+            [
+              .[]
+              | select(.Action == "output")
+              | (.Output | sub("\r?\n$"; "")) as $fn
+              | select($fn | test("^Fuzz([A-Z0-9_][A-Za-z0-9_]*)?$"))
+              | .Package as $pkg
+              | (if $pkg == $mod then "." else ($pkg | ltrimstr($mod + "/")) end) as $dir
+              | (if $dir == "." then $fn else ($dir + "/" + $fn) end) as $name
+              | select($filter == "" or ($name | test($filter)))
+              | {pkg: $pkg, dir: $dir, fuzz: $fn, name: $name}
+            ]
+            | sort_by(.name)
+            | .[]
+            | "\(.pkg)\t\(.dir)\t\(.fuzz)\t\(.name)"
+          ' fuzz-list.json)
+
+          total_targets="${#targets[@]}"
+          if [ "$total_targets" -eq 0 ]; then
+            echo "::error::No fuzz targets discovered (filter: '${INPUT_TARGET}')." >&2
+            exit 1
+          fi
+
+          per_target_min_sec=$((fuzztime_sec > 0 ? fuzztime_sec + 30 : 30))
+          total_required_sec=$((total_targets * per_target_min_sec))
+          if [ "$total_required_sec" -gt "$loop_budget_sec" ]; then
+            echo "::error::Requested ${total_targets} target(s) x ${fuzztime} (minimum ${total_required_sec}s including 30s per-target overhead) exceeds the ${loop_budget_sec}s fuzzing budget (90m job timeout minus 15m reserved for setup and reporting). Lower fuzztime or set a target filter." >&2
+            exit 1
+          fi
+
+          echo "Discovered ${total_targets} fuzz target(s) (fuzztime=${fuzztime}, total loop budget=${loop_budget_sec}s)"
+          echo "ran_fuzz=true" >> "$GITHUB_OUTPUT"
+
+          loop_deadline=$((SECONDS + loop_budget_sec))
+          failed_targets=()
+          : > fuzz-failure/report.md
+
+          for idx in "${!targets[@]}"; do
+            IFS=$'\t' read -r pkg dir fuzz name <<< "${targets[$idx]}"
+            remaining_targets=$((total_targets - idx))
+            remaining_budget=$((loop_deadline - SECONDS))
+            min_required_budget=$((fuzztime_sec > 0 ? fuzztime_sec + 30 : 30))
+
+            if [ "$remaining_budget" -lt "$min_required_budget" ]; then
+              skipped_names=()
+              for skip_idx in $(seq "$idx" $((total_targets - 1))); do
+                IFS=$'\t' read -r _ _ _ skip_name <<< "${targets[$skip_idx]}"
+                skipped_names+=("$skip_name")
+              done
+              skipped_list=$(printf '%s, ' "${skipped_names[@]}")
+              skipped_list="${skipped_list%, }"
+              echo "::error::Fuzzing budget (${loop_budget_sec}s) exhausted before running: ${skipped_list}"
+              failed_targets+=("budget exhausted before: ${skipped_list}")
+              {
+                echo "### Runtime budget exhausted"
+                echo ""
+                echo "Stopped before reaching the job timeout so failure artifacts and Issue reporting can still complete."
+                echo "Skipped target(s): ${skipped_list}"
+                echo ""
+              } >> fuzz-failure/report.md
+              break
+            fi
+
+            if [ "$fuzztime_sec" -gt 0 ]; then
+              # Allow 5m beyond -fuzztime for compilation, baseline coverage, and minimization.
+              target_timeout=$((fuzztime_sec + 300))
+            else
+              # For iteration-count runs (Nx), cap each target to a fair share of the remaining budget (up to 30m).
+              target_timeout=$((remaining_budget / remaining_targets))
+              if [ "$target_timeout" -gt 1800 ]; then
+                target_timeout=1800
+              fi
+              if [ "$target_timeout" -lt 30 ]; then
+                target_timeout=30
+              fi
+            fi
+            if [ "$target_timeout" -gt "$remaining_budget" ]; then
+              target_timeout="$remaining_budget"
+            fi
+
+            safe_id="${name//[^A-Za-z0-9._-]/-}"
+            log_file="fuzz-failure/${safe_id}.log"
+
+            echo "::group::Fuzz ${name}"
+            echo "Running: timeout --signal=QUIT --kill-after=30s ${target_timeout}s go test -run='^$' -fuzz='^${fuzz}$' -fuzztime=${fuzztime} -timeout=${target_timeout}s ${pkg}"
+
+            # Go does not enforce -timeout during coverage-guided fuzzing; wrap with
+            # GNU timeout (sending SIGQUIT first so Go dumps goroutine stacks on hang).
+            set +e
+            timeout --signal=QUIT --kill-after=30s "${target_timeout}s" \
+              go test -run='^$' -fuzz="^${fuzz}$" -fuzztime="${fuzztime}" -timeout="${target_timeout}s" "${pkg}" 2>&1 | tee "$log_file"
+            status=$?
+            set -e
+
+            if [ "$status" -eq 0 ]; then
+              rm -f "$log_file"
+              echo "::endgroup::"
+              continue
+            fi
+
+            echo "::endgroup::"
+            if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+              echo "::error::Fuzz target ${name} timed out after ${target_timeout}s"
+            else
+              echo "::error::Fuzz target ${name} failed (exit ${status})"
+            fi
+            failed_targets+=("$name")
+
+            corpus_dir="${dir}/testdata/fuzz/${fuzz}"
+            new_files=()
+            if [ -d "$corpus_dir" ]; then
+              while IFS= read -r file; do
+                [ -n "$file" ] || continue
+                new_files+=("$file")
+                mkdir -p "fuzz-failure/$(dirname "$file")"
+                cp "$file" "fuzz-failure/$file"
+              done < <(git ls-files --others --exclude-standard -- "$corpus_dir")
+            fi
+
+            {
+              echo "### \`${name}\`"
+              echo ""
+              if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+                echo "Target exceeded the per-target wall-clock timeout (${target_timeout}s) and was terminated with \`SIGQUIT\`."
+                echo ""
+              fi
+              if [ "${#new_files[@]}" -gt 0 ]; then
+                for file in "${new_files[@]}"; do
+                  corpus_name=$(basename "$file")
+                  echo "Failing input written to \`${file}\`:"
+                  echo ""
+                  echo '```bash'
+                  echo "go test -v -run='^${fuzz}/${corpus_name}$' ${pkg}"
+                  echo '```'
+                  echo ""
+                  echo "<details><summary>Corpus contents (first 4 KiB)</summary>"
+                  echo ""
+                  echo '~~~~text'
+                  head -c 4096 "$file"
+                  echo ""
+                  echo '~~~~'
+                  echo ""
+                  echo "</details>"
+                  echo ""
+                done
+              else
+                echo "No new corpus file was written under \`${corpus_dir}\` (the failure may be a timeout, OOM, or existing seed regression)."
+                echo ""
+              fi
+              echo "<details><summary>Last 60 lines of log</summary>"
+              echo ""
+              echo '~~~~text'
+              tail -n 60 "$log_file"
+              echo '~~~~'
+              echo ""
+              echo "</details>"
+              echo ""
+            } >> fuzz-failure/report.md
+          done
+
+          if [ "${#failed_targets[@]}" -gt 0 ]; then
+            failed_list=$(printf '%s, ' "${failed_targets[@]}")
+            failed_list="${failed_list%, }"
+            echo "failed_targets=${failed_list}" >> "$GITHUB_OUTPUT"
+            echo "notify_failure=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Fuzz Failures (${#failed_targets[@]}/${total_targets})"
+              echo ""
+              for target_name in "${failed_targets[@]}"; do
+                echo "- \`${target_name}\`"
+              done
+              echo ""
+              echo "Download workflow artifact \`fuzz-failure-${GITHUB_RUN_ID}\` for failing corpus files, reproduction commands, and logs."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Save fuzz corpus cache
+        if: ${{ !cancelled() && steps.run-fuzz.outputs.ran_fuzz == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.go-env.outputs.fuzz_cache }}
+          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload failing corpus artifact
+        if: failure() && steps.run-fuzz.outputs.notify_failure == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failure-${{ github.run_id }}
+          path: fuzz-failure
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Create or update GitHub Issue on failure
+        if: failure() && steps.run-fuzz.outputs.notify_failure == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          FUZZTIME: ${{ steps.run-fuzz.outputs.fuzztime }}
+          FAILED_TARGETS: ${{ steps.run-fuzz.outputs.failed_targets }}
+        run: |
+          set -euo pipefail
+
+          issue_title="[Fuzz] Fuzz test failure"
+          failed_summary="${FAILED_TARGETS:-unknown (check workflow logs)}"
+          fuzztime_summary="${FUZZTIME:-3m}"
+
+          {
+            echo "Automated fuzz testing detected failure(s)."
+            echo ""
+            echo "- **Workflow run**: ${RUN_URL}"
+            echo "- **Branch / Ref**: \`${REF_NAME}\`"
+            echo "- **Commit**: \`${SHA}\`"
+            echo "- **Trigger**: \`${EVENT_NAME}\` (\`fuzztime=${fuzztime_summary}\`)"
+            echo "- **Failed target(s)**: ${failed_summary}"
+            echo "- **Artifact**: \`fuzz-failure-${RUN_ID}\` (attached to the workflow run above)"
+            echo ""
+            echo "Crashing inputs and detailed logs are intentionally omitted from this public issue; inspect the workflow run and attached artifact to reproduce locally."
+          } > fuzz-issue.md
+
+          existing_issue=$(gh issue list \
+            --repo "$REPO" \
+            --state open \
+            --search "\"${issue_title}\" in:title" \
+            --json number,title \
+            | jq -r --arg title "$issue_title" 'map(select(.title == $title)) | first | .number // empty')
+
+          if [ -n "$existing_issue" ]; then
+            echo "Updating existing open issue #${existing_issue}"
+            gh issue edit "$existing_issue" --repo "$REPO" --body-file fuzz-issue.md
+            gh issue comment "$existing_issue" --repo "$REPO" --body "$(printf 'Fuzz run failed again on `%s` (`%s`): **%s**\n\nSee workflow run: %s' "$SHA" "$REF_NAME" "$failed_summary" "$RUN_URL")"
+          else
+            echo "Creating new issue: ${issue_title}"
+            gh issue create \
+              --repo "$REPO" \
+              --title "$issue_title" \
+              --label "bug,tests" \
+              --body-file fuzz-issue.md \
+            || gh issue create \
+              --repo "$REPO" \
+              --title "$issue_title" \
+              --body-file fuzz-issue.md
+          fi

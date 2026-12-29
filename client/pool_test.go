@@ -6,8 +6,10 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-mysql-org/go-mysql/packet"
 	"github.com/go-mysql-org/go-mysql/test_util"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -44,6 +46,53 @@ func (s *poolTestSuite) TestPool_Close() {
 	require.Len(s.T(), pool.readyConnection, 0)
 	_, err = pool.GetConn(context.Background())
 	require.Error(s.T(), err)
+}
+
+// A test of its own, not part of poolTestSuite: synctest needs everything inside
+// its bubble, so the pool gets fake connections instead of a server.
+func TestPool_CloseWhenExhausted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := &Pool{
+			maxAlive:        1,
+			readyConnection: make(chan Connection),
+			connect: func() (*Conn, error) {
+				conn, _ := net.Pipe()
+				return &Conn{Conn: packet.NewConn(conn)}, nil
+			},
+		}
+		pool.ctx, pool.cancel = context.WithCancel(context.Background())
+		pool.wg.Add(1)
+		go pool.newConnectionProducer()
+
+		// take the only connection, so the pool is at maxAlive
+		conn, err := pool.GetConn(context.Background())
+		require.NoError(t, err)
+		defer pool.PutConn(conn)
+
+		waiting := make(chan error, 1)
+		go func() {
+			_, err := pool.GetConn(context.Background())
+			waiting <- err
+		}()
+		synctest.Wait() // GetConn is now waiting
+
+		closed := make(chan struct{})
+		go func() {
+			pool.Close()
+			close(closed)
+		}()
+
+		// a hung Close keeps polling on a timer, which synctest does not
+		// report as a deadlock
+		synctest.Wait()
+		select {
+		case <-closed:
+		default:
+			t.Fatal("Close did not return")
+		}
+		err = <-waiting
+		require.ErrorContains(t, err, "pool closed")
+	})
 }
 
 func (s *poolTestSuite) TestPool_WrongPassword() {

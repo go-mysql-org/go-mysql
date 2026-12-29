@@ -372,6 +372,11 @@ func main() {
 }
 ```
 
+For `VARCHAR` and `VARBINARY`, call `rows.ColumnTypes()` and then
+`ColumnType.Length()` to get the maximum length in characters and bytes,
+respectively. Check the returned `ok` value. It is false for other types or
+when the driver cannot determine the length from the result metadata.
+
 ### Structured Connector
 
 If you prefer a structured configuration over a DSN string, you can use
