@@ -1,0 +1,42 @@
+name: Label issues by title prefix
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  label:
+    name: Label issue
+    # Skip edits that don't change the title, so that labels that were removed
+    # by hand are not added again.
+    if: github.event.action == 'opened' || github.event.changes.title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          TITLE: ${{ github.event.issue.title }}
+        run: |
+          # Matches titles like "replication: ..." and "mysql,client: ..."
+          [[ "$TITLE" == *": "* ]] || exit 0
+
+          args=()
+          IFS=',/' read -ra parts <<< "${TITLE%%: *}"
+          for part in "${parts[@]}"; do
+            part="${part# }"
+            # Keep the labels in sync with .github/labeler.yml
+            case "${part,,}" in
+              canal|client|driver|mysql|replication|server)
+                args+=(-f "labels[]=${part,,}")
+                ;;
+            esac
+          done
+
+          if [ "${#args[@]}" -gt 0 ]; then
+            gh api "repos/$REPO/issues/$NUMBER/labels" "${args[@]}"
+          fi
