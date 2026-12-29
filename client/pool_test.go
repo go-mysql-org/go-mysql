@@ -82,17 +82,16 @@ func TestPool_CloseWhenExhausted(t *testing.T) {
 			close(closed)
 		}()
 
+		// a hung Close keeps polling on a timer, which synctest does not
+		// report as a deadlock
+		synctest.Wait()
 		select {
 		case <-closed:
-		case <-time.After(time.Second):
+		default:
 			t.Fatal("Close did not return")
 		}
-		select {
-		case err := <-waiting:
-			require.ErrorContains(t, err, "pool closed")
-		case <-time.After(time.Second):
-			t.Fatal("GetConn did not return")
-		}
+		err = <-waiting
+		require.ErrorContains(t, err, "pool closed")
 	})
 }
 
