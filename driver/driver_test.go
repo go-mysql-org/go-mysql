@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"database/sql"
 	"flag"
 	"fmt"
 	"net/url"
@@ -59,25 +60,45 @@ func (s *testDriverSuite) TestColumnTypeLength() {
 	require.NoError(s.T(), err)
 	defer conn.Close()
 
-	_, err = conn.ExecContext(ctx, "CREATE TEMPORARY TABLE column_lengths (v VARCHAR(12) CHARACTER SET utf8mb4, b VARBINARY(10), i INT)")
+	_, err = conn.ExecContext(ctx, `CREATE TEMPORARY TABLE column_lengths (
+		v VARCHAR(12) CHARACTER SET utf8mb4,
+		l VARCHAR(13) CHARACTER SET latin1,
+		u VARCHAR(14) CHARACTER SET utf8mb3,
+		b VARBINARY(10),
+		i INT
+	)`)
 	require.NoError(s.T(), err)
 	defer func() { _, _ = conn.ExecContext(ctx, "DROP TEMPORARY TABLE column_lengths") }()
 
-	rows, err := conn.QueryContext(ctx, "SELECT v, b, i FROM column_lengths LIMIT 0")
+	var original sql.NullString
+	err = conn.QueryRowContext(ctx, "SELECT @@character_set_results").Scan(&original)
 	require.NoError(s.T(), err)
-	defer rows.Close()
-	cols, err := rows.ColumnTypes()
-	require.NoError(s.T(), err)
-	require.Len(s.T(), cols, 3)
+	defer func() {
+		_, err := conn.ExecContext(ctx, "SET character_set_results = ?", original)
+		require.NoError(s.T(), err)
+	}()
 
-	length, ok := cols[0].Length()
-	require.True(s.T(), ok)
-	require.EqualValues(s.T(), 12, length)
-	length, ok = cols[1].Length()
-	require.True(s.T(), ok)
-	require.EqualValues(s.T(), 10, length)
-	_, ok = cols[2].Length()
-	require.False(s.T(), ok)
+	for _, results := range []string{"utf8mb4", "latin1", "NULL"} {
+		s.T().Run(results, func(t *testing.T) {
+			_, err := conn.ExecContext(ctx, "SET character_set_results = "+results)
+			require.NoError(t, err)
+
+			rows, err := conn.QueryContext(ctx, "SELECT v, l, u, b, i FROM column_lengths LIMIT 0")
+			require.NoError(t, err)
+			defer rows.Close()
+			cols, err := rows.ColumnTypes()
+			require.NoError(t, err)
+			require.Len(t, cols, 5)
+
+			for i, want := range []int64{12, 13, 14, 10} {
+				length, ok := cols[i].Length()
+				require.True(t, ok, cols[i].Name())
+				require.Equal(t, want, length, cols[i].Name())
+			}
+			_, ok := cols[4].Length()
+			require.False(t, ok)
+		})
+	}
 }
 
 func (s *testDriverSuite) TestStmt() {
