@@ -113,6 +113,11 @@ func NewCanal(cfg *Config) (*Canal, error) {
 		return nil, errors.Trace(err)
 	}
 
+	// checkBinlogRowFormat has connected to the server.
+	if c.cfg.Flavor == "" {
+		c.cfg.Flavor = mysql.DetectFlavor(c.conn.GetServerVersion())
+	}
+
 	if err := c.checkTableCase(); err != nil {
 		return nil, errors.Trace(err)
 	}

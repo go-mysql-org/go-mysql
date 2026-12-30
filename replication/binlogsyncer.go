@@ -27,7 +27,9 @@ var errSyncRunning = errors.New("Sync is running, must Close first")
 type BinlogSyncerConfig struct {
 	// ServerID is the unique ID in cluster.
 	ServerID uint32
-	// Flavor is "mysql" or "mariadb", if not set, use "mysql" default.
+	// Flavor is "mysql" or "mariadb". If not set, it is detected from the
+	// version of the server on the first connection. With "mysql", a MariaDB
+	// server does not send its own GTID events, but events that MySQL has too.
 	Flavor string
 
 	// Host is for MySQL server host.
@@ -422,6 +424,11 @@ func (b *BinlogSyncer) registerSlave() error {
 		return errors.Trace(err)
 	}
 
+	if b.cfg.Flavor == "" {
+		b.cfg.Flavor = mysql.DetectFlavor(b.c.GetServerVersion())
+		b.parser.SetFlavor(b.cfg.Flavor)
+	}
+
 	if b.cfg.Option != nil {
 		if err = b.cfg.Option(b.c); err != nil {
 			return errors.Trace(err)
@@ -588,14 +595,18 @@ func (b *BinlogSyncer) GetNextPosition() mysql.Position {
 	return b.nextPos
 }
 
+// checkFlavor logs an error if the configured flavor is not that of the server.
 func (b *BinlogSyncer) checkFlavor() {
 	serverVersion := b.c.GetServerVersion()
-	if b.cfg.Flavor != mysql.MariaDBFlavor &&
-		strings.Contains(serverVersion, "MariaDB") {
+	detected := mysql.DetectFlavor(serverVersion)
+	// The syncer handles any flavor other than `mariadb` as `mysql`.
+	if (b.cfg.Flavor == mysql.MariaDBFlavor) != (detected == mysql.MariaDBFlavor) {
 		// Setting the flavor to `mysql` causes MariaDB to try and behave
 		// in a MySQL compatible way. In this mode MariaDB won't use
 		// MariaDB specific binlog event types, but may used dummy events instead.
-		b.cfg.Logger.Error("misconfigured flavor for server", slog.String("flavor", b.cfg.Flavor), slog.String("version", serverVersion))
+		// With the flavor set to `mariadb`, MySQL can't start from a GTID set.
+		b.cfg.Logger.Error("misconfigured flavor for server", slog.String("flavor", b.cfg.Flavor),
+			slog.String("detected", detected), slog.String("version", serverVersion))
 	}
 }
 

@@ -87,6 +87,20 @@ func TestMysqlEmptyDecode(t *testing.T) {
 	require.Equal(t, 0, n)
 }
 
+func TestDetectFlavor(t *testing.T) {
+	for version, flavor := range map[string]string{
+		"8.0.11":                        MySQLFlavor,
+		"5.7.22-log":                    MySQLFlavor,
+		"8.0.11-TiDB-v8.5.1":            MySQLFlavor,
+		"":                              MySQLFlavor,
+		"11.4.14-MariaDB-log":           MariaDBFlavor,
+		"5.5.5-10.6.16-MariaDB-1:10.6":  MariaDBFlavor, // handshake before 11.0
+		"10.11.6-mariadb-custom-suffix": MariaDBFlavor,
+	} {
+		require.Equal(t, flavor, DetectFlavor(version), version)
+	}
+}
+
 func TestValidateFlavor(t *testing.T) {
 	tbls := []struct {
 		flavor string

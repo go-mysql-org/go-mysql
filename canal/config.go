@@ -54,8 +54,10 @@ type Config struct {
 	User     string `toml:"user"`
 	Password string `toml:"password"`
 
-	Charset         string        `toml:"charset"`
-	ServerID        uint32        `toml:"server_id"`
+	Charset  string `toml:"charset"`
+	ServerID uint32 `toml:"server_id"`
+	// Flavor is "mysql" or "mariadb". If it is empty, NewCanal sets it to the
+	// flavor that it detects from the version of the server.
 	Flavor          string        `toml:"flavor"`
 	HeartbeatPeriod time.Duration `toml:"heartbeat_period"`
 	ReadTimeout     time.Duration `toml:"read_timeout"`

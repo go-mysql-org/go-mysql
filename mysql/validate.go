@@ -5,6 +5,16 @@ import (
 	"strings"
 )
 
+// DetectFlavor returns the flavor of a server from the version that it reports
+// in the handshake, in VERSION() or in a binlog format description event:
+// [MariaDBFlavor] if the version names MariaDB, and [MySQLFlavor] otherwise.
+func DetectFlavor(serverVersion string) string {
+	if strings.Contains(strings.ToLower(serverVersion), "mariadb") {
+		return MariaDBFlavor
+	}
+	return MySQLFlavor
+}
+
 func ValidateFlavor(flavor string) error {
 	switch strings.ToLower(flavor) {
 	case MySQLFlavor:

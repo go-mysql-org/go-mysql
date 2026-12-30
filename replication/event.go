@@ -242,7 +242,7 @@ func (e *FormatDescriptionEvent) Decode(data []byte) error {
 		e.ServerVersion = string(serverVersionRaw[:serverVersionLength])
 	}
 	checksumProduct := checksumVersionProductMysql
-	if strings.Contains(strings.ToLower(e.ServerVersion), "mariadb") {
+	if mysql.DetectFlavor(e.ServerVersion) == mysql.MariaDBFlavor {
 		checksumProduct = checksumVersionProductMariaDB
 	}
 
