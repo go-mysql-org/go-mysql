@@ -2,15 +2,14 @@ package replication
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
-
-	"github.com/pingcap/errors"
 )
 
 var (
-	ErrNeedSyncAgain = errors.New("Last sync error or closed, try sync and get event again")
-	ErrSyncClosed    = errors.New("Sync was closed")
+	ErrNeedSyncAgain = errors.New("last sync error or closed, try sync and get event again")
+	ErrSyncClosed    = errors.New("sync was closed")
 )
 
 // BinlogStreamer gets the streaming event.

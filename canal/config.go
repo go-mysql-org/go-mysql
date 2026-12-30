@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"github.com/pingcap/errors"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -123,7 +122,7 @@ type Config struct {
 func NewConfigWithFile(name string) (*Config, error) {
 	data, err := os.ReadFile(name)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	return NewConfig(string(data))
@@ -134,7 +133,7 @@ func NewConfig(data string) (*Config, error) {
 
 	_, err := toml.Decode(data, &c)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	return &c, nil

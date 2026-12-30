@@ -1,11 +1,11 @@
 package driver
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/errors"
 )
 
 // DriverOption sets configuration on a client connection before the MySQL handshake.
@@ -35,13 +35,19 @@ func CollationOption(c *client.Conn, value string) error {
 func ReadTimeoutOption(c *client.Conn, value string) error {
 	var err error
 	c.ReadTimeout, err = time.ParseDuration(value)
-	return errors.Wrap(err, "invalid duration value for readTimeout option")
+	if err != nil {
+		return fmt.Errorf("invalid duration value for readTimeout option: %w", err)
+	}
+	return nil
 }
 
 func WriteTimeoutOption(c *client.Conn, value string) error {
 	var err error
 	c.WriteTimeout, err = time.ParseDuration(value)
-	return errors.Wrap(err, "invalid duration value for writeTimeout option")
+	if err != nil {
+		return fmt.Errorf("invalid duration value for writeTimeout option: %w", err)
+	}
+	return nil
 }
 
 func CompressOption(c *client.Conn, value string) error {
@@ -54,7 +60,7 @@ func CompressOption(c *client.Conn, value string) error {
 		c.UnsetCapability(mysql.CLIENT_COMPRESS)
 		c.UnsetCapability(mysql.CLIENT_ZSTD_COMPRESSION_ALGORITHM)
 	default:
-		return errors.Errorf("invalid compression algorithm '%s', valid values are 'zstd','zlib','uncompressed'", value)
+		return fmt.Errorf("invalid compression algorithm '%s', valid values are 'zstd','zlib','uncompressed'", value)
 	}
 
 	return nil

@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/binary"
-	stderrors "errors"
+	"errors"
+	"fmt"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/errors"
 )
 
 func (c *Conn) readHandshakeResponse() error {
@@ -105,7 +105,7 @@ func (c *Conn) decodeFirstPart(data []byte) (newData []byte, pos int, err error)
 	// is this a SSLRequest packet?
 	if len(data) == (4 + 4 + 1 + 23) {
 		if c.serverConf.capability&mysql.CLIENT_SSL == 0 {
-			return nil, 0, errors.Errorf("The host '%s' does not support SSL connections", c.RemoteAddr().String())
+			return nil, 0, fmt.Errorf("the host '%s' does not support SSL connections", c.RemoteAddr().String())
 		}
 		// switch to TLS
 		tlsConn := tls.Server(c.Conn.Conn, c.serverConf.tlsConfig)
@@ -250,7 +250,7 @@ func (c *Conn) handleAuthMatch(authData []byte) (bool, error) {
 	// if the client responds the handshake with a different auth method, the server will send the AuthSwitchRequest packet
 	// to the client to ask the client to switch.
 	if err := c.acquireCredential(); err != nil {
-		if stderrors.Is(err, errUnknownUser) && isEmptyPassword(authData) {
+		if errors.Is(err, errUnknownUser) && isEmptyPassword(authData) {
 			// MySQL reports "(using password: NO)" for an unknown user too.
 			return false, errUnknownUserNoPassword
 		}

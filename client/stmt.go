@@ -3,6 +3,7 @@ package client
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -10,7 +11,6 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/stmt"
 	"github.com/go-mysql-org/go-mysql/utils"
-	"github.com/pingcap/errors"
 )
 
 type Stmt struct {
@@ -35,7 +35,7 @@ func (s *Stmt) WarningsNum() int {
 
 func (s *Stmt) Execute(args ...any) (*mysql.Result, error) {
 	if err := s.write(args...); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	return s.conn.readResult(true)
@@ -43,7 +43,7 @@ func (s *Stmt) Execute(args ...any) (*mysql.Result, error) {
 
 func (s *Stmt) ExecuteSelectStreaming(result *mysql.Result, perRowCb SelectPerRowCallback, perResCb SelectPerResultCallback, args ...any) error {
 	if err := s.write(args...); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return s.conn.readResultStreaming(true, result, perRowCb, perResCb)
@@ -70,7 +70,7 @@ func (s *Stmt) ExecuteProcedureMultiResults(forward StmtProcedureMultiResultForw
 		return errors.New("forward callback cannot be nil")
 	}
 	if err := s.write(args...); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	var forwardErr error
 	for {
@@ -94,7 +94,7 @@ func (s *Stmt) ExecuteProcedureMultiResults(forward StmtProcedureMultiResultForw
 
 func (s *Stmt) Close() error {
 	if err := s.conn.writeCommandUint32(mysql.COM_STMT_CLOSE, s.ID); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return nil
@@ -284,12 +284,12 @@ func (s *Stmt) write(args ...any) error {
 
 func (c *Conn) Prepare(query string) (*Stmt, error) {
 	if err := c.writeCommandStr(mysql.COM_STMT_PREPARE, query); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	data, err := c.ReadPacket()
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	if data[0] == mysql.ERR_HEADER {
@@ -329,13 +329,13 @@ func (c *Conn) Prepare(query string) (*Stmt, error) {
 		for i := range s.Params {
 			data, err := s.conn.ReadPacket()
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 			s.RawParamFields[i] = data
 		}
 		if s.conn.capability&mysql.CLIENT_DEPRECATE_EOF == 0 {
 			if packet, err := s.conn.ReadPacket(); err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			} else if !c.isEOFPacket(packet) {
 				return nil, mysql.ErrMalformPacket
 			}
@@ -347,13 +347,13 @@ func (c *Conn) Prepare(query string) (*Stmt, error) {
 		for i := range s.Columns {
 			data, err := s.conn.ReadPacket()
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 			s.RawColumnFields[i] = data
 		}
 		if s.conn.capability&mysql.CLIENT_DEPRECATE_EOF == 0 {
 			if packet, err := s.conn.ReadPacket(); err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			} else if !c.isEOFPacket(packet) {
 				return nil, mysql.ErrMalformPacket
 			}

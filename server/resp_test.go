@@ -13,7 +13,6 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/packet"
 	mockconn "github.com/go-mysql-org/go-mysql/test_util/conn"
-	perrors "github.com/pingcap/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -181,7 +180,7 @@ func TestConnWriteErrorWrappedMyError(t *testing.T) {
 		name string
 		err  error
 	}{
-		{name: "pingcap Trace", err: perrors.Trace(merr)},
+		{name: "not wrapped", err: merr},
 		{name: "fmt wrap", err: fmt.Errorf("stmt execute: %w", merr)},
 	}
 	for _, tc := range cases {

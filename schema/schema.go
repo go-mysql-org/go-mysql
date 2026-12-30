@@ -6,12 +6,11 @@ package schema
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/pingcap/errors"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 )
@@ -286,7 +285,7 @@ func IsTableExist(conn mysql.Executer, schema string, name string) (bool, error)
 	query := fmt.Sprintf("SELECT * FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = '%s' and TABLE_NAME = '%s' LIMIT 1", schema, name)
 	r, err := conn.Execute(query)
 	if err != nil {
-		return false, errors.Trace(err)
+		return false, err
 	}
 
 	return r.RowNumber() == 1, nil
@@ -302,11 +301,11 @@ func NewTableFromSqlDB(conn *sql.DB, schema string, name string) (*Table, error)
 	}
 
 	if err := ta.fetchColumnsViaSQLDB(conn); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	if err := ta.fetchIndexesViaSQLDB(conn); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	return ta, nil
@@ -321,11 +320,11 @@ func NewTable(conn mysql.Executer, schema string, name string) (*Table, error) {
 	}
 
 	if err := ta.fetchColumns(conn); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	if err := ta.fetchIndexes(conn); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	return ta, nil
@@ -334,7 +333,7 @@ func NewTable(conn mysql.Executer, schema string, name string) (*Table, error) {
 func (ta *Table) fetchColumns(conn mysql.Executer) error {
 	r, err := conn.Execute(fmt.Sprintf("show full columns from `%s`.`%s`", ta.Schema, ta.Name))
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	for i := 0; i < r.RowNumber(); i++ {
@@ -352,7 +351,7 @@ func (ta *Table) fetchColumns(conn mysql.Executer) error {
 func (ta *Table) fetchColumnsViaSQLDB(conn *sql.DB) error {
 	r, err := conn.Query(fmt.Sprintf("show full columns from `%s`.`%s`", ta.Schema, ta.Name))
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	defer r.Close()
@@ -365,7 +364,7 @@ func (ta *Table) fetchColumnsViaSQLDB(conn *sql.DB) error {
 		var collation sql.NullString
 		err := r.Scan(&name, &colType, &collation, &unused, &unused, &unused, &extra, &unused, &unused)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 		ta.AddColumn(name, colType, collation.String, extra)
 	}
@@ -400,7 +399,7 @@ func isIndexInvisible(value string) bool {
 func (ta *Table) fetchIndexes(conn mysql.Executer) error {
 	r, err := conn.Execute(fmt.Sprintf("show index from `%s`.`%s`", ta.Schema, ta.Name))
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	var currentIndex *Index
 	currentName := ""
@@ -429,7 +428,7 @@ func (ta *Table) fetchIndexes(conn mysql.Executer) error {
 func (ta *Table) fetchIndexesViaSQLDB(conn *sql.DB) error {
 	r, err := conn.Query(fmt.Sprintf("show index from `%s`.`%s`", ta.Schema, ta.Name))
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	defer r.Close()
@@ -447,7 +446,7 @@ func (ta *Table) fetchIndexesViaSQLDB(conn *sql.DB) error {
 		var visible sql.NullString
 		cols, err := r.Columns()
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 		hasInvisibleIndex := hasInvisibleIndexSupportFromColumns(cols)
 		values := make([]any, len(cols))
@@ -473,7 +472,7 @@ func (ta *Table) fetchIndexesViaSQLDB(conn *sql.DB) error {
 		}
 		err = r.Scan(values...)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 
 		if currentName != indexName {
@@ -548,10 +547,9 @@ func (ta *Table) fetchPrimaryKeyColumns() error {
 func (ta *Table) GetPKValues(row []any) ([]any, error) {
 	indexes := ta.PKColumns
 	if len(indexes) == 0 {
-		return nil, errors.Errorf("table %s has no PK", ta)
+		return nil, fmt.Errorf("table %s has no PK", ta)
 	} else if len(ta.Columns) != len(row) {
-		return nil, errors.Errorf("table %s has %d columns, but row data %v len is %d", ta,
-			len(ta.Columns), row, len(row))
+		return nil, fmt.Errorf("table %s has %d columns, but row data %v len is %d", ta, len(ta.Columns), row, len(row))
 	}
 
 	values := make([]any, 0, len(indexes))
@@ -567,7 +565,7 @@ func (ta *Table) GetPKValues(row []any) ([]any, error) {
 func (ta *Table) GetColumnValue(column string, row []any) (any, error) {
 	index := ta.FindColumn(column)
 	if index == -1 {
-		return nil, errors.Errorf("table %s has no column name %s", ta, column)
+		return nil, fmt.Errorf("table %s has no column name %s", ta, column)
 	}
 
 	return row[index], nil

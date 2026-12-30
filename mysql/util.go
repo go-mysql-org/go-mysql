@@ -12,6 +12,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	mrand "math/rand"
@@ -22,7 +23,6 @@ import (
 
 	"filippo.io/edwards25519"
 	"github.com/go-mysql-org/go-mysql/utils"
-	"github.com/pingcap/errors"
 )
 
 func Pstack() string {
@@ -305,10 +305,10 @@ func DecompressMariadbData(data []byte) ([]byte, error) {
 	}
 	lenSize := int(data[0] & 0x07)
 	if lenSize < 1 || lenSize > 4 {
-		return nil, errors.Errorf("compressed event data header %#02x has %d length bytes, want 1 to 4", data[0], lenSize)
+		return nil, fmt.Errorf("compressed event data header %#02x has %d length bytes, want 1 to 4", data[0], lenSize)
 	}
 	if len(data) < 1+lenSize {
-		return nil, errors.Errorf("compressed event data is %d bytes, too short for its %d-byte header", len(data), 1+lenSize)
+		return nil, fmt.Errorf("compressed event data is %d bytes, too short for its %d-byte header", len(data), 1+lenSize)
 	}
 	size := BFixedLengthInt(data[1 : 1+lenSize])
 	r, err := zlib.NewReader(bytes.NewReader(data[1+lenSize:]))
@@ -535,7 +535,7 @@ func FormatBinaryDate(n int, data []byte) ([]byte, error) {
 			data[2],
 			data[3]), nil
 	default:
-		return nil, errors.Errorf("invalid date packet length %d", n)
+		return nil, fmt.Errorf("invalid date packet length %d", n)
 	}
 }
 
@@ -568,7 +568,7 @@ func FormatBinaryDateTime(n int, data []byte) ([]byte, error) {
 			data[6],
 			binary.LittleEndian.Uint32(data[7:11])), nil
 	default:
-		return nil, errors.Errorf("invalid datetime packet length %d", n)
+		return nil, fmt.Errorf("invalid datetime packet length %d", n)
 	}
 }
 
@@ -602,7 +602,7 @@ func FormatBinaryTime(n int, data []byte) ([]byte, error) {
 			binary.LittleEndian.Uint32(data[8:12]),
 		)
 	default:
-		return nil, errors.Errorf("invalid time packet length %d", n)
+		return nil, fmt.Errorf("invalid time packet length %d", n)
 	}
 	if bytes[0] == 0 {
 		return bytes[1:], nil
@@ -638,10 +638,21 @@ func GetNetProto(addr string) string {
 	return "tcp"
 }
 
-// ErrorEqual returns a boolean indicating whether err1 is equal to err2.
+// rootCause returns the innermost error in the chain of err.
+func rootCause(err error) error {
+	for {
+		inner := errors.Unwrap(err)
+		if inner == nil {
+			return err
+		}
+		err = inner
+	}
+}
+
+// ErrorEqual returns a boolean indicating whether the root causes of err1 and err2 are equal.
 func ErrorEqual(err1, err2 error) bool {
-	e1 := errors.Cause(err1)
-	e2 := errors.Cause(err2)
+	e1 := rootCause(err1)
+	e2 := rootCause(err2)
 
 	if e1 == e2 {
 		return true

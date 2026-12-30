@@ -6,9 +6,8 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
 	"fmt"
-
-	"github.com/pingcap/errors"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/utils"
@@ -198,7 +197,7 @@ func (c *Conn) handleAuthResult() error {
 
 		// Do not allow to change the auth plugin more than once
 		if switchToPlugin != "" {
-			return errors.Errorf("can not switch auth plugin more than once")
+			return errors.New("can not switch auth plugin more than once")
 		}
 	}
 
@@ -226,7 +225,7 @@ func (c *Conn) handleAuthResult() error {
 			_, err = c.readOK()
 			return err
 		default:
-			return errors.Errorf("invalid packet %x", data[0])
+			return fmt.Errorf("invalid packet %x", data[0])
 		}
 	case mysql.AUTH_SHA256_PASSWORD:
 		if len(data) == 0 {
@@ -286,7 +285,7 @@ func (c *Conn) readAuthResult() ([]byte, string, error) {
 func (c *Conn) readOK() (*mysql.Result, error) {
 	data, err := c.ReadPacket()
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	switch data[0] {
@@ -305,7 +304,7 @@ func (c *Conn) readResult(binary bool) (*mysql.Result, error) {
 	var err error
 	bs.B, err = c.ReadPacketReuseMem(bs.B[:0])
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	switch bs.B[0] {
@@ -326,7 +325,7 @@ func (c *Conn) readResultStreaming(binary bool, result *mysql.Result, perRowCb S
 	var err error
 	bs.B, err = c.ReadPacketReuseMem(bs.B[:0])
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	switch bs.B[0] {
@@ -337,7 +336,7 @@ func (c *Conn) readResultStreaming(binary bool, result *mysql.Result, perRowCb S
 
 		okResult, err := c.handleOKPacket(bs.B)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 
 		result.Status = okResult.Status
@@ -370,11 +369,11 @@ func (c *Conn) readResultset(data []byte, binary bool) (*mysql.Result, error) {
 	result := mysql.NewResultReserveResultset(int(count))
 
 	if err := c.readResultColumns(result); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	if err := c.readResultRows(result, binary); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	return result, nil
@@ -398,7 +397,7 @@ func (c *Conn) readResultsetStreaming(data []byte, binary bool, result *mysql.Re
 	result.Streaming = mysql.StreamingSelect
 
 	if err := c.readResultColumns(result); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	if perResCb != nil {
@@ -408,7 +407,7 @@ func (c *Conn) readResultsetStreaming(data []byte, binary bool, result *mysql.Re
 	}
 
 	if err := c.readResultRowsStreaming(result, binary, perRowCb); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	// this resultset is done streaming
@@ -510,7 +509,7 @@ func (c *Conn) readResultRows(result *mysql.Result, isBinary bool) (err error) {
 	for i := range result.Values {
 		result.Values[i], err = result.RowDatas[i].Parse(result.Fields, isBinary, result.Values[i])
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	}
 
@@ -558,13 +557,13 @@ func (c *Conn) readResultRowsStreaming(result *mysql.Result, isBinary bool, perR
 		// Parse this row
 		row, err = mysql.RowData(data).Parse(result.Fields, isBinary, row)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 
 		// Send the row to "userland" code
 		err = perRowCb(row)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	}
 

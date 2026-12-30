@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -13,7 +14,6 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/pingcap/errors"
 )
 
 // Note that MySQL normalized the value set by `SET GTID_NEXT='AUTOMATIC:<tag>`
@@ -82,7 +82,7 @@ func DecodeMysqlGTIDSet(data []byte) (*MysqlGTIDSet, error) {
 	pos := 8
 	for range n {
 		if len(data) < pos+16 {
-			return nil, errors.Errorf("invalid gtid set buffer, expected %d or more but got %d", pos+16, len(data))
+			return nil, fmt.Errorf("invalid gtid set buffer, expected %d or more but got %d", pos+16, len(data))
 		}
 		sid, err := uuid.FromBytes(data[pos : pos+16])
 		if err != nil {
@@ -107,7 +107,7 @@ func DecodeMysqlGTIDSet(data []byte) (*MysqlGTIDSet, error) {
 		}
 
 		if len(data) < pos+8 {
-			return nil, errors.Errorf("invalid gtid set buffer, expected %d or more but got %d", pos+8, len(data))
+			return nil, fmt.Errorf("invalid gtid set buffer, expected %d or more but got %d", pos+8, len(data))
 		}
 		intervalCount := binary.LittleEndian.Uint64(data[pos : pos+8])
 		pos += 8
@@ -115,10 +115,10 @@ func DecodeMysqlGTIDSet(data []byte) (*MysqlGTIDSet, error) {
 			return nil, errors.New("invalid gtid set buffer, got zero interval count")
 		}
 		if intervalCount > math.MaxInt/16 { // 16 = minimum interval size of start+stop (8+8)
-			return nil, errors.Errorf("invalid gtid set buffer, too many intervals: %d", intervalCount)
+			return nil, fmt.Errorf("invalid gtid set buffer, too many intervals: %d", intervalCount)
 		}
 		if len(data) < pos+(int(intervalCount)*16) {
-			return nil, errors.Errorf("invalid gtid set buffer, expected %d or more but got %d", pos+(int(intervalCount)*16), len(data))
+			return nil, fmt.Errorf("invalid gtid set buffer, expected %d or more but got %d", pos+(int(intervalCount)*16), len(data))
 		}
 		intervals := make(IntervalSlice, 0, intervalCount)
 		for range intervalCount {
@@ -145,7 +145,7 @@ func DecodeMysqlGTIDSet(data []byte) (*MysqlGTIDSet, error) {
 	}
 
 	if pos < len(data) {
-		return &s, errors.Errorf("invalid gtid set buffer, found %d trailing bytes", len(data)-pos)
+		return &s, fmt.Errorf("invalid gtid set buffer, found %d trailing bytes", len(data)-pos)
 	}
 	return &s, nil
 }
@@ -163,12 +163,12 @@ func ParseMysqlGTIDSet(str string) (GTIDSet, error) {
 		// Handle UUID/SID
 		sep := strings.Split(strings.TrimSpace(part), ":")
 		if len(sep) < 2 {
-			return nil, errors.Errorf("invalid GTID format, must UUID[:tag]:interval[[:tag]:interval]")
+			return nil, errors.New("invalid GTID format, must UUID[:tag]:interval[[:tag]:interval]")
 		}
 
 		u, err := uuid.Parse(sep[0])
 		if err != nil {
-			return nil, errors.Trace(err)
+			return nil, err
 		}
 
 		if _, ok := s[u]; !ok {
@@ -185,14 +185,14 @@ func ParseMysqlGTIDSet(str string) (GTIDSet, error) {
 			} else {
 				in, err := parseInterval(sep[i])
 				if err != nil {
-					return nil, errors.Trace(err)
+					return nil, err
 				}
 				s[u][tag] = append(s[u][tag], in)
 			}
 		}
 		for tag, val := range s[u] {
 			if val == nil {
-				return nil, errors.Errorf("invalid GTID format, missing interval for tag %s", tag)
+				return nil, fmt.Errorf("invalid GTID format, missing interval for tag %s", tag)
 			}
 			s[u][tag] = val.Normalize()
 		}

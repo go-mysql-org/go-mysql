@@ -2,6 +2,7 @@ package replication
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -10,7 +11,6 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/utils"
 	"github.com/goccy/go-json"
-	"github.com/pingcap/errors"
 )
 
 //nolint:revive // JSONB type tags mirror the upstream MySQL JSON binary format
@@ -305,7 +305,7 @@ func (d *jsonBinaryDecoder) decodeValue(tp byte, data []byte) any {
 	case JSONB_OPAQUE:
 		return d.decodeOpaque(data)
 	default:
-		d.err = errors.Errorf("invalid json type %d", tp)
+		d.err = fmt.Errorf("invalid json type %d", tp)
 	}
 
 	return nil
@@ -313,7 +313,7 @@ func (d *jsonBinaryDecoder) decodeValue(tp byte, data []byte) any {
 
 func (d *jsonBinaryDecoder) decodeObjectOrArray(data []byte, isSmall bool, isObject bool) any {
 	if d.depth >= jsonbMaxDepth {
-		d.err = errors.Errorf("JSON document is nested deeper than %d levels", jsonbMaxDepth)
+		d.err = fmt.Errorf("JSON document is nested deeper than %d levels", jsonbMaxDepth)
 		return nil
 	}
 	d.depth++
@@ -353,7 +353,7 @@ func (d *jsonBinaryDecoder) decodeObjectOrArray(data []byte, isSmall bool, isObj
 	// count, which can overflow where int has 32 bits.
 	headerSize := 2 * offsetSize
 	if size < headerSize || count > (size-headerSize)/entrySize {
-		d.err = errors.Errorf("header with %d entries > size %d", count, size)
+		d.err = fmt.Errorf("header with %d entries > size %d", count, size)
 		return nil
 	}
 	headerSize += count * entrySize
@@ -373,7 +373,7 @@ func (d *jsonBinaryDecoder) decodeObjectOrArray(data []byte, isSmall bool, isObj
 
 			// Key must start after value entry and end within the object
 			if keyOffset < headerSize || keyOffset > size || keyLength > size-keyOffset {
-				d.err = errors.Errorf("invalid key offset %d length %d, must be within [%d, %d]", keyOffset, keyLength, headerSize, size)
+				d.err = fmt.Errorf("invalid key offset %d length %d, must be within [%d, %d]", keyOffset, keyLength, headerSize, size)
 				return nil
 			}
 
@@ -412,7 +412,7 @@ func (d *jsonBinaryDecoder) decodeObjectOrArray(data []byte, isSmall bool, isObj
 
 		// Value must start after the header and within the container
 		if valueOffset < headerSize || valueOffset >= size {
-			d.err = errors.Errorf("invalid value offset %d, must be within [%d, %d)", valueOffset, headerSize, size)
+			d.err = fmt.Errorf("invalid value offset %d, must be within [%d, %d)", valueOffset, headerSize, size)
 			return nil
 		}
 
@@ -471,7 +471,7 @@ func (d *jsonBinaryDecoder) decodeLiteral(data []byte) any {
 		return false
 	}
 
-	d.err = errors.Errorf("invalid literal %c", tp)
+	d.err = fmt.Errorf("invalid literal %c", tp)
 
 	return nil
 }
@@ -482,7 +482,7 @@ func (d *jsonBinaryDecoder) isDataShort(data []byte, expected int) bool {
 	}
 
 	if len(data) < expected {
-		d.err = errors.Errorf("data len %d < expected %d", len(data), expected)
+		d.err = fmt.Errorf("data len %d < expected %d", len(data), expected)
 	}
 
 	return d.err != nil
@@ -635,7 +635,7 @@ func (d *jsonBinaryDecoder) decodeDecimal(data []byte) any {
 	// decodeDecimal reads as many bytes as the precision and scale need
 	// without checking the length of its input.
 	if precision == 0 || scale > precision {
-		d.err = errors.Errorf("invalid decimal precision %d scale %d", precision, scale)
+		d.err = fmt.Errorf("invalid decimal precision %d scale %d", precision, scale)
 		return nil
 	}
 	if d.isDataShort(data[2:], decimalBinSize(precision, scale)) {
@@ -656,7 +656,7 @@ func (d *jsonBinaryDecoder) decodeDecimal(data []byte) any {
 	if d.mysqlTextMode {
 		s, ok := v.(string)
 		if !ok {
-			d.err = errors.Errorf("decimal decode returned %T, want string", v)
+			d.err = fmt.Errorf("decimal decode returned %T, want string", v)
 			return nil
 		}
 		return jsonRawNumber(s)
@@ -726,7 +726,7 @@ func (d *jsonBinaryDecoder) decodeCount(data []byte, isSmall bool) int {
 	v := d.decodeUint32(data)
 	if uint64(v) > math.MaxInt {
 		// Only where int has 32 bits; no container is that large.
-		d.err = errors.Errorf("count or offset %d does not fit in int", v)
+		d.err = fmt.Errorf("count or offset %d does not fit in int", v)
 		return 0
 	}
 
@@ -746,7 +746,7 @@ func (d *jsonBinaryDecoder) decodeVariableLength(data []byte) (int, int) {
 
 		if v&0x80 == 0 {
 			if length > math.MaxUint32 {
-				d.err = errors.Errorf("variable length %d must <= %d", length, int64(math.MaxUint32))
+				d.err = fmt.Errorf("variable length %d must <= %d", length, int64(math.MaxUint32))
 				return 0, 0
 			}
 
@@ -754,7 +754,7 @@ func (d *jsonBinaryDecoder) decodeVariableLength(data []byte) (int, int) {
 			// The value must fit in the data, which also keeps the length
 			// within int.
 			if length > uint64(len(data)-pos) {
-				d.err = errors.Errorf("data len %d < expected %d", len(data), length+uint64(pos))
+				d.err = fmt.Errorf("data len %d < expected %d", len(data), length+uint64(pos))
 				return 0, 0
 			}
 			return int(length), pos

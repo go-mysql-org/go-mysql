@@ -2,6 +2,7 @@ package canal
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -11,7 +12,6 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/schema"
 	"github.com/go-mysql-org/go-mysql/utils"
-	"github.com/pingcap/errors"
 	"github.com/shopspring/decimal"
 )
 
@@ -44,14 +44,13 @@ func (h *dumpParseHandler) Data(db string, table string, values []string) error 
 
 	tableInfo, err := h.c.GetTable(db, table)
 	if err != nil {
-		e := errors.Cause(err)
-		if e == ErrExcludedTable ||
-			e == schema.ErrTableNotExist ||
-			e == schema.ErrMissingTableMeta {
+		if errors.Is(err, ErrExcludedTable) ||
+			errors.Is(err, schema.ErrTableNotExist) ||
+			errors.Is(err, schema.ErrMissingTableMeta) {
 			return nil
 		}
 		h.c.cfg.Logger.Error("error getting table information", slog.String("database", db), slog.String("table", table), slog.Any("error", err))
-		return errors.Trace(err)
+		return err
 	}
 
 	vs := make([]any, len(values))
@@ -154,7 +153,7 @@ func (c *Canal) dump() error {
 	if c.master.GTIDSet() != nil {
 		gset, err := c.GetMasterGTIDSet()
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 		h.gset = gset
 	}
@@ -162,7 +161,7 @@ func (c *Canal) dump() error {
 	if c.cfg.Dump.SkipMasterData {
 		pos, err := c.GetMasterPos()
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 		c.cfg.Logger.Info("skip master data, get current binlog position", slog.Any("position", pos))
 		h.name = pos.Name
@@ -172,14 +171,14 @@ func (c *Canal) dump() error {
 	start := utils.Now()
 	c.cfg.Logger.Info("try dump MySQL and parse")
 	if err := c.dumper.DumpAndParse(h); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	pos := mysql.Position{Name: h.name, Pos: uint32(h.pos)}
 	c.master.Update(pos)
 	c.master.UpdateGTIDSet(h.gset)
 	if err := c.eventHandler.OnPosSynced(nil, pos, c.master.GTIDSet(), true); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	var startPos fmt.Stringer = pos
 	if h.gset != nil {

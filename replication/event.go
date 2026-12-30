@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -15,7 +16,6 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/serialization"
 	"github.com/google/uuid"
-	"github.com/pingcap/errors"
 )
 
 const (
@@ -89,7 +89,7 @@ type EventHeader struct {
 
 func (h *EventHeader) Decode(data []byte) error {
 	if len(data) < EventHeaderSize {
-		return errors.Errorf("header size too short %d, must 19", len(data))
+		return fmt.Errorf("header size too short %d, must 19", len(data))
 	}
 
 	pos := 0
@@ -113,7 +113,7 @@ func (h *EventHeader) Decode(data []byte) error {
 	// pos += 2
 
 	if h.EventSize < uint32(EventHeaderSize) {
-		return errors.Errorf("invalid event size %d, must >= 19", h.EventSize)
+		return fmt.Errorf("invalid event size %d, must >= 19", h.EventSize)
 	}
 
 	return nil
@@ -232,7 +232,7 @@ func (e *FormatDescriptionEvent) Decode(data []byte) error {
 	pos++
 
 	if e.EventHeaderLength != byte(EventHeaderSize) {
-		return errors.Errorf("invalid event header length %d, must 19", e.EventHeaderLength)
+		return fmt.Errorf("invalid event header length %d, must 19", e.EventHeaderLength)
 	}
 
 	serverVersionLength := bytes.Index(serverVersionRaw, []byte{0x0})

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pingcap/errors"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -229,9 +228,9 @@ func (s *clientTestSuite) TestConn_TLS_Certificate() {
 		return nil
 	})
 	require.Error(s.T(), err)
-	if !strings.Contains(errors.ErrorStack(err), "certificate is not valid for any names") &&
-		!strings.Contains(errors.ErrorStack(err), "certificate is valid for") {
-		s.T().Fatalf("expected errors for server name verification, but got unknown error: %s", errors.ErrorStack(err))
+	if !strings.Contains(err.Error(), "certificate is not valid for any names") &&
+		!strings.Contains(err.Error(), "certificate is valid for") {
+		s.T().Fatalf("expected errors for server name verification, but got unknown error: %s", err.Error())
 	}
 }
 

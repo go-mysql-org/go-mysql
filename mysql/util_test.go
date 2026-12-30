@@ -3,6 +3,7 @@ package mysql
 import (
 	"bytes"
 	"compress/zlib"
+	"fmt"
 	"io"
 	"runtime"
 	"testing"
@@ -217,4 +218,14 @@ func TestDecompressMariadbDataDeclaredLength(t *testing.T) {
 
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20))
+}
+
+func TestErrorEqual(t *testing.T) {
+	wrapped := fmt.Errorf("read: %w", fmt.Errorf("header: %w", ErrBadConn))
+
+	require.True(t, ErrorEqual(nil, nil))
+	require.True(t, ErrorEqual(wrapped, ErrBadConn))
+	require.True(t, ErrorEqual(ErrBadConn, wrapped))
+	require.False(t, ErrorEqual(wrapped, nil))
+	require.False(t, ErrorEqual(wrapped, ErrMalformPacket))
 }

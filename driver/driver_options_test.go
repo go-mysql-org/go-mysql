@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pingcap/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-mysql-org/go-mysql/client"
@@ -419,7 +418,7 @@ func (h *mockHandler) handleQuery(query string, binary bool, args []any) (*mysql
 		}
 
 		if err != nil {
-			return nil, errors.Trace(err)
+			return nil, err
 		}
 		return &mysql.Result{
 			Status:       0,

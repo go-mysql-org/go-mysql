@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path"
@@ -9,14 +10,13 @@ import (
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/errors"
 )
 
 // StartBackup starts the backup process for the binary log and writes to the backup directory.
 func (b *BinlogSyncer) StartBackup(backupDir string, p mysql.Position, timeout time.Duration) error {
 	err := os.MkdirAll(backupDir, 0o755)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	if b.cfg.SynchronousEventHandler == nil {
 		return b.StartBackupWithHandler(p, timeout, func(filename string) (io.WriteCloser, error) {
@@ -29,7 +29,7 @@ func (b *BinlogSyncer) StartBackup(backupDir string, p mysql.Position, timeout t
 func (b *BinlogSyncer) StartBackupGTID(backupDir string, gset mysql.GTIDSet, timeout time.Duration) error {
 	err := os.MkdirAll(backupDir, 0o755)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	if b.cfg.SynchronousEventHandler == nil {
 		return b.StartBackupWithHandlerAndGTID(gset, timeout, func(filename string) (io.WriteCloser, error) {
@@ -56,8 +56,7 @@ func (b *BinlogSyncer) StartBackupWithHandler(p mysql.Position, timeout time.Dur
 		timeout = 30 * 3600 * 24 * time.Second
 	}
 	if b.cfg.SynchronousEventHandler != nil {
-		//nolint:revive // leading identifier is a Go function name
-		return errors.New("StartBackupWithHandler cannot be used when SynchronousEventHandler is set. Use StartSynchronousBackup instead.")
+		return errors.New("StartBackupWithHandler cannot be used when SynchronousEventHandler is set. Use StartSynchronousBackup instead")
 	}
 
 	// Force use raw mode
@@ -69,7 +68,7 @@ func (b *BinlogSyncer) StartBackupWithHandler(p mysql.Position, timeout time.Dur
 	}
 	s, err := b.StartSync(p)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	return processWithHandler(b, s, backupHandler, timeout)
 }
@@ -87,8 +86,7 @@ func (b *BinlogSyncer) StartBackupWithHandlerAndGTID(gset mysql.GTIDSet, timeout
 		timeout = 30 * 3600 * 24 * time.Second
 	}
 	if b.cfg.SynchronousEventHandler != nil {
-		//nolint:revive // leading identifier is a Go function name
-		return errors.New("StartBackupWithHandlerAndGTID cannot be used when SynchronousEventHandler is set. Use StartSynchronousBackupWithGTID instead.")
+		return errors.New("StartBackupWithHandlerAndGTID cannot be used when SynchronousEventHandler is set. Use StartSynchronousBackupWithGTID instead")
 	}
 
 	// Force use raw mode
@@ -101,7 +99,7 @@ func (b *BinlogSyncer) StartBackupWithHandlerAndGTID(gset mysql.GTIDSet, timeout
 
 	s, err := b.StartSyncGTID(gset)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	return processWithHandler(b, s, backupHandler, timeout)
 }
@@ -113,7 +111,7 @@ func (b *BinlogSyncer) StartSynchronousBackup(p mysql.Position, timeout time.Dur
 	}
 	s, err := b.StartSync(p)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return process(b, s, timeout)
@@ -127,7 +125,7 @@ func (b *BinlogSyncer) StartSynchronousBackupWithGTID(gset mysql.GTIDSet, timeou
 
 	s, err := b.StartSyncGTID(gset)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return process(b, s, timeout)
@@ -153,7 +151,7 @@ func process(b *BinlogSyncer, s *BinlogStreamer, timeout time.Duration) error {
 		return nil
 	case err := <-s.ech:
 		// An error occurred during streaming
-		return errors.Trace(err)
+		return err
 	}
 }
 
@@ -176,12 +174,12 @@ func processWithHandler(b *BinlogSyncer, s *BinlogStreamer, backupHandler *Backu
 		case <-b.ctx.Done():
 			return nil
 		case err := <-s.ech:
-			return errors.Trace(err)
+			return err
 		case e := <-s.ch:
 			s.release(e)
 			err := backupHandler.HandleEvent(e)
 			if err != nil {
-				return errors.Trace(err)
+				return err
 			}
 		}
 	}
@@ -222,33 +220,33 @@ func (h *BackupEventHandler) HandleEvent(e *BinlogEvent) error {
 		if h.w != nil {
 			if err = h.w.Close(); err != nil {
 				h.w = nil
-				return errors.Trace(err)
+				return err
 			}
 		}
 
 		if len(h.filename) == 0 {
-			return errors.Errorf("empty binlog filename for FormatDescriptionEvent")
+			return errors.New("empty binlog filename for FormatDescriptionEvent")
 		}
 
 		h.w, err = h.handler(h.filename)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 
 		// Write binlog header 0xfebin
 		_, err = h.w.Write(BinLogFileHeader)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	}
 
 	if h.w != nil {
 		n, err := h.w.Write(e.RawData)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 		if n != len(e.RawData) {
-			return errors.Trace(io.ErrShortWrite)
+			return io.ErrShortWrite
 		}
 	} else {
 		return errors.New("writer is not initialized")

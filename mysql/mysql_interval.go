@@ -1,13 +1,12 @@
 package mysql
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/pingcap/errors"
 )
 
 // Like MySQL GTID Interval struct, [start, stop), left closed and right open
@@ -27,7 +26,7 @@ func parseInterval(str string) (i Interval, err error) {
 	case 1:
 		i.Start, err = strconv.ParseInt(p[0], 10, 64)
 		if err != nil {
-			return i, errors.Errorf("invalid interval format for '%s', not numeric: %v ", p[0], err)
+			return i, fmt.Errorf("invalid interval format for '%s', not numeric: %v ", p[0], err)
 		}
 		i.Stop = i.Start + 1
 	case 2:

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	_ "github.com/go-mysql-org/go-mysql/driver"
-	"github.com/pingcap/errors"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -245,7 +244,7 @@ func (h *testHandler) handleQuery(query string, binary bool) (*mysql.Result, err
 		}
 
 		if err != nil {
-			return nil, errors.Trace(err)
+			return nil, err
 		}
 		return mysql.NewResult(r), nil
 	case "insert":

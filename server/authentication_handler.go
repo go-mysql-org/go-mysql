@@ -1,11 +1,12 @@
 package server
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"sync"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 )
 
@@ -70,7 +71,7 @@ func (c Credential) hashPassword(password string) (string, error) {
 		return password, nil
 
 	default:
-		return "", errors.Errorf("unknown authentication plugin name '%s'", c.AuthPluginName)
+		return "", fmt.Errorf("unknown authentication plugin name '%s'", c.AuthPluginName)
 	}
 }
 
@@ -97,7 +98,7 @@ func (h *InMemoryAuthenticationHandler) GetCredential(username string) (credenti
 	}
 	c, valid := v.(Credential)
 	if !valid {
-		return Credential{}, true, errors.Errorf("invalid credential")
+		return Credential{}, true, errors.New("invalid credential")
 	}
 	return c, true, nil
 }
@@ -109,7 +110,7 @@ func (h *InMemoryAuthenticationHandler) AddUser(username, password string, optio
 	}
 
 	if !isAuthMethodSupported(authPluginName) {
-		return errors.Errorf("unknown authentication plugin name '%s'", authPluginName)
+		return fmt.Errorf("unknown authentication plugin name '%s'", authPluginName)
 	}
 
 	h.userPool.Store(username, Credential{
