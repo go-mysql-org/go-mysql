@@ -3,17 +3,18 @@ package replication
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"math"
 	"strconv"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/goccy/go-json"
 )
 
 // This file holds the MySQL-text marshalers used by jsonBinaryDecoder
 // when its mysqlTextMode flag is set. Wrapping the leaf decode returns
-// in these types lets the existing json.Marshal pass produce JSON text
+// in these types lets the existing marshalJSON pass produce JSON text
 // that is faithful to each JSONB value's original type tag where the
 // JSON text grammar can express it (DOUBLE 1.0 stays "1.0"; NEWDECIMAL
 // stays unquoted; etc.) and preserves the JSONB key order.
@@ -102,35 +103,37 @@ func (o jsonOpaque) mysqlString() []byte {
 }
 
 // jsonObject preserves JSONB key order (length-then-bytes, which is what
-// MySQL emits) instead of going through map[string]any, which json.Marshal
+// MySQL emits) instead of going through map[string]any, which marshalJSON
 // would sort lexicographically.
 type jsonObject struct {
 	keys   []string
 	values []any
 }
 
-func (o jsonObject) MarshalJSON() ([]byte, error) {
-	var buf bytes.Buffer
-	buf.WriteByte('{')
-	for i, k := range o.keys {
-		if i > 0 {
-			buf.WriteByte(',')
-		}
-		buf.WriteByte('"')
-		writeJSONString(&buf, []byte(k))
-		buf.WriteString(`":`)
-		vb, err := json.Marshal(o.values[i])
-		if err != nil {
-			return nil, err
-		}
-		buf.Write(vb)
+// MarshalJSONTo writes o directly to enc. With MarshalJSON every level of a
+// nested object would check and copy the text of all levels below it.
+func (o jsonObject) MarshalJSONTo(enc *jsontext.Encoder) error {
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return err
 	}
-	buf.WriteByte('}')
-	return buf.Bytes(), nil
+	var key bytes.Buffer
+	for i, k := range o.keys {
+		key.Reset()
+		key.WriteByte('"')
+		writeJSONString(&key, []byte(k))
+		key.WriteByte('"')
+		if err := enc.WriteValue(key.Bytes()); err != nil {
+			return err
+		}
+		if err := json.MarshalEncode(enc, o.values[i]); err != nil {
+			return err
+		}
+	}
+	return enc.WriteToken(jsontext.EndObject)
 }
 
 // writeMySQLJSON writes a value that jsonBinaryDecoder returned in
-// mysqlTextMode the way MySQL shows it. Unlike json.Marshal it puts a space
+// mysqlTextMode the way MySQL shows it. Unlike marshalJSON it puts a space
 // after ',' and ':' and does not escape '<', '>' and '&'.
 func writeMySQLJSON(buf *bytes.Buffer, v any) {
 	writeString := func(s []byte) {

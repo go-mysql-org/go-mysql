@@ -218,7 +218,7 @@ func TestHandleEventAndACKTaggedGTIDResumeSet(t *testing.T) {
 	tagged := func(tag string, gno int64) *BinlogEvent {
 		return &BinlogEvent{
 			Header: &EventHeader{EventType: GTID_TAGGED_LOG_EVENT},
-			Event:  &GtidTaggedLogEvent{GTIDEvent: GTIDEvent{SID: u[:], Tag: mysql.NewTag(tag), GNO: gno}},
+			Event:  &GtidTaggedLogEvent{SID: u[:], Tag: mysql.NewTag(tag), GNO: gno},
 		}
 	}
 

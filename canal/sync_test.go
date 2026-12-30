@@ -216,7 +216,7 @@ func TestHandleEventGTID(t *testing.T) {
 		{
 			name: "tagged",
 			event: &replication.GtidTaggedLogEvent{
-				GTIDEvent: replication.GTIDEvent{SID: sid[:], Tag: mysql.NewTag("t1"), GNO: 5},
+				SID: sid[:], Tag: mysql.NewTag("t1"), GNO: 5,
 			},
 			expected: "5aa72a7f-44a8-11ea-947f-0242ac190002:t1:5",
 		},

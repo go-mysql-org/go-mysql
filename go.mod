@@ -1,11 +1,10 @@
 module github.com/go-mysql-org/go-mysql
 
-go 1.25.0
+go 1.27.0
 
 require (
 	filippo.io/edwards25519 v1.2.0
 	github.com/BurntSushi/toml v1.6.0
-	github.com/goccy/go-json v0.10.6
 	github.com/google/uuid v1.6.0
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/klauspost/compress v1.20.3

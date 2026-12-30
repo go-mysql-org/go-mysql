@@ -52,17 +52,17 @@ func CompareBinlogFileName(a, b string) int {
 		// If you supply an extension in the log name (for example, --log-bin=base_name.extension),
 		// the extension is silently removed and ignored.
 		// ref: https://dev.mysql.com/doc/refman/8.0/en/binary-log.html
-		i := strings.LastIndexByte(n, '.')
-		if i == -1 {
+		before, after, ok := strings.CutLast(n, ".")
+		if !ok {
 			// try keeping backward compatibility
 			return n, 0
 		}
 
-		seq, err := strconv.Atoi(n[i+1:])
+		seq, err := strconv.Atoi(after)
 		if err != nil {
 			panic(fmt.Sprintf("binlog file %s doesn't contain numeric extension", err))
 		}
-		return n[:i], seq
+		return before, seq
 	}
 
 	// get the basename(aBase) and the serial number(aSeq)

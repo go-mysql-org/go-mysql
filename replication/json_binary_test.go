@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/goccy/go-json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,7 +107,7 @@ func TestRegularFloat64_MarshalJSON_TruncatesTrailingZero(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := json.Marshal(tt.input)
+			result, err := marshalJSON(tt.input)
 			require.NoError(t, err)
 			require.Equal(t, tt.expected, string(result))
 		})
@@ -152,12 +151,12 @@ func TestFloatWithTrailingZero_vs_RegularFloat64_Comparison(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Test FloatWithTrailingZero
-			trailingResult, err := json.Marshal(FloatWithTrailingZero(tc.value))
+			trailingResult, err := marshalJSON(FloatWithTrailingZero(tc.value))
 			require.NoError(t, err)
 			require.Equal(t, tc.withTrailing, string(trailingResult))
 
 			// Test regular float64
-			regularResult, err := json.Marshal(tc.value)
+			regularResult, err := marshalJSON(tc.value)
 			require.NoError(t, err)
 			require.Equal(t, tc.withoutTrailing, string(regularResult))
 
@@ -188,7 +187,7 @@ func TestJsonBinaryDecoder_decodeDoubleWithTrailingZero(t *testing.T) {
 	require.Equal(t, FloatWithTrailingZero(5.0), result)
 
 	// Test JSON marshaling
-	jsonBytes, err := json.Marshal(result)
+	jsonBytes, err := marshalJSON(result)
 	require.NoError(t, err)
 	require.Equal(t, "5.0", string(jsonBytes))
 }
@@ -246,7 +245,7 @@ func TestJsonBinaryDecoder_decodeValue_JSONB_DOUBLE(t *testing.T) {
 			require.IsType(t, tt.expectedType, result)
 
 			// Test JSON marshaling
-			jsonBytes, err := json.Marshal(result)
+			jsonBytes, err := marshalJSON(result)
 			require.NoError(t, err)
 			require.Equal(t, tt.expectedJSONString, string(jsonBytes))
 		})
@@ -376,7 +375,7 @@ func TestFloatWithTrailingZero_NonFinite(t *testing.T) {
 	// NaN and ±Inf stay invalid JSON, as for float64; they must not turn
 	// into the null that formatMySQLDouble writes for them.
 	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
-		_, err := json.Marshal(FloatWithTrailingZero(v))
+		_, err := marshalJSON(FloatWithTrailingZero(v))
 		require.Error(t, err, "%v", v)
 	}
 }
@@ -418,7 +417,7 @@ func TestFloatWithTrailingZero_Integration(t *testing.T) {
 		Total:    FloatWithTrailingZero(25.0), // Should become "25.0"
 	}
 
-	jsonBytes, err := json.Marshal(data)
+	jsonBytes, err := marshalJSON(data)
 	require.NoError(t, err)
 
 	expectedJSON := `{"price":10.0,"quantity":2.5,"total":25.0}`
@@ -437,7 +436,7 @@ func TestFloatWithTrailingZero_Integration(t *testing.T) {
 		Total:    25.0,
 	}
 
-	regularJSONBytes, err := json.Marshal(regularData)
+	regularJSONBytes, err := marshalJSON(regularData)
 	require.NoError(t, err)
 
 	regularExpectedJSON := `{"price":10,"quantity":2.5,"total":25}`

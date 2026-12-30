@@ -224,7 +224,7 @@ func TestRenderJSONAsMySQLTextOpaqueUnknown(t *testing.T) {
 // hand-constructed JSONB_DOUBLE byte stream (the simplest JSONB layout:
 // a single scalar). It confirms the renderer emits MySQL-style "1.0" for
 // a whole-number double instead of "1" (which the legacy decoder would
-// produce because float64(1.0) marshals to "1" via json.Marshal).
+// produce because float64(1.0) marshals to "1" via marshalJSON).
 //
 // JSONB_OBJECT / JSONB_ARRAY / JSONB_OPAQUE layouts (offset tables,
 // inline-vs-pointer values, NEWDECIMAL/DATETIME payloads) are covered by
@@ -409,7 +409,7 @@ func TestRenderJSONAsMySQLTextLargeArray(t *testing.T) {
 
 // TestRenderJSONAsMySQLTextNestedObject exercises a jsonObject value
 // nested inside another jsonObject. This is the path that would break
-// if jsonObject.MarshalJSON ever stopped recursing through json.Marshal
+// if jsonObject.MarshalJSONTo ever stopped recursing through MarshalEncode
 // (e.g. if a future change started writing leaf bytes directly).
 func TestRenderJSONAsMySQLTextNestedObject(t *testing.T) {
 	// Inner SMALL_OBJECT body for {"inner": 1}:
@@ -594,7 +594,7 @@ func TestRenderJSONAsMySQLTextOpaqueZeroTemporals(t *testing.T) {
 // ignoreDecodeErr=true the renderer returns a *valid* JSON document
 // ("null") rather than the half-written buffer it accumulated before
 // hitting the error. This matches the legacy decoder, which returns
-// Go nil -> json.Marshal -> "null" in the same scenario.
+// Go nil -> marshalJSON -> "null" in the same scenario.
 func TestRenderJSONAsMySQLTextIgnoreDecodeError(t *testing.T) {
 	// SMALL_OBJECT body that claims size=10 but only supplies 4 bytes.
 	data := []byte{JSONB_SMALL_OBJECT, 0x00, 0x00, 0x0A, 0x00}

@@ -9,7 +9,6 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/utils"
-	"github.com/goccy/go-json"
 	"github.com/pingcap/errors"
 )
 
@@ -50,12 +49,10 @@ const (
 
 	// jsonbMaxDepth is the deepest nesting of arrays and objects that the
 	// decoder follows. It keeps a document from overflowing the goroutine
-	// stack, and it limits the cost of marshaling nested objects, which
-	// grows with the depth times the size of what they contain. It is not
-	// a MySQL limit: in-place updates with JSON_SET or JSON_REPLACE do not
-	// apply JSON_DOCUMENT_MAX_DEPTH (100) to the whole document, so MySQL
-	// can store deeper documents, and copies keep them. The decoder rejects
-	// those that go past this limit.
+	// stack. It is not a MySQL limit: in-place updates with JSON_SET or
+	// JSON_REPLACE do not apply JSON_DOCUMENT_MAX_DEPTH (100) to the whole
+	// document, so MySQL can store deeper documents, and copies keep them.
+	// The decoder rejects those that go past this limit.
 	jsonbMaxDepth = 1000
 )
 
@@ -211,7 +208,7 @@ func jsonbGetValueEntrySize(isSmall bool) int {
 // decodeJSONBinary decodes the JSON binary encoding data and returns the
 // common JSON encoding data. When RenderJSONAsMySQLText is set on the
 // parent RowsEvent the decoder wraps leaf values in MySQL-text marshalers
-// (see json_mysql_text.go) so json.Marshal produces MySQL's textual JSON
+// (see json_mysql_text.go) so marshalJSON produces MySQL's textual JSON
 // form, faithful to each JSONB value's original type tag where the JSON
 // text grammar can express it. Not every tag survives a text round trip;
 // see BinlogSyncerConfig.RenderJSONAsMySQLText for the list.
@@ -239,7 +236,7 @@ func (e *RowsEvent) decodeJSONBinary(data []byte) ([]byte, error) {
 		return nil, d.err
 	}
 
-	return json.Marshal(v)
+	return marshalJSON(v)
 }
 
 type jsonBinaryDecoder struct {
@@ -431,7 +428,7 @@ func (d *jsonBinaryDecoder) decodeObjectOrArray(data []byte, isSmall bool, isObj
 
 	if d.mysqlTextMode {
 		// Preserve JSONB key order (length-then-bytes, which is what MySQL
-		// emits) instead of going through map[string]any, which json.Marshal
+		// emits) instead of going through map[string]any, which marshalJSON
 		// would sort lexicographically.
 		return jsonObject{keys: keys, values: values}
 	}
