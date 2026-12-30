@@ -86,6 +86,7 @@ func NewCanal(cfg *Config) (*Canal, error) {
 		dialer := &net.Dialer{}
 		cfg.Dialer = dialer.DialContext
 	}
+	cfg.Flavor = strings.ToLower(cfg.Flavor)
 	c.cfg = cfg
 
 	c.ctx, c.cancel = context.WithCancel(context.Background())

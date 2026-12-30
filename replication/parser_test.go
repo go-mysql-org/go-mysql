@@ -60,6 +60,7 @@ func TestTableMapEventFlavor(t *testing.T) {
 		{"", "11.4.14-MariaDB-log", true},
 		{"mysql", "11.4.14-MariaDB-log", false},
 		{"mariadb", "8.0.11", true},
+		{"MariaDB", "8.0.11", true},
 	} {
 		parser := NewBinlogParser()
 		parser.SetFlavor(tc.flavor)

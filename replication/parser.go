@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -278,7 +279,7 @@ func (p *BinlogParser) SetVerifyChecksum(verify bool) {
 // "mariadb". If it is empty, the default, the parser takes the flavor from the
 // server version in the format description event.
 func (p *BinlogParser) SetFlavor(flavor string) {
-	p.flavor = flavor
+	p.flavor = strings.ToLower(flavor)
 }
 
 // getPayloadDecoder returns a zstd decoder from the parser's decoder

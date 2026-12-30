@@ -101,6 +101,18 @@ func TestDetectFlavor(t *testing.T) {
 	}
 }
 
+func TestParseGTIDSetFlavorCase(t *testing.T) {
+	for flavor, gtid := range map[string]string{
+		"MySQL":   "de278ad0-2106-11e4-9f8e-6edd0ca20947:1-2",
+		"MariaDB": "0-1-2",
+	} {
+		require.NoError(t, ValidateFlavor(flavor))
+		gset, err := ParseGTIDSet(flavor, gtid)
+		require.NoError(t, err)
+		require.Equal(t, gtid, gset.String())
+	}
+}
+
 func TestValidateFlavor(t *testing.T) {
 	tbls := []struct {
 		flavor string

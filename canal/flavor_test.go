@@ -34,6 +34,7 @@ func TestNewCanalFlavor(t *testing.T) {
 		{"", "8.4.0", mysql.MySQLFlavor},
 		{"", "11.4.14-MariaDB-log", mysql.MariaDBFlavor},
 		{mysql.MySQLFlavor, "11.4.14-MariaDB-log", mysql.MySQLFlavor},
+		{"MariaDB", "11.4.14-MariaDB-log", mysql.MariaDBFlavor},
 	} {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)

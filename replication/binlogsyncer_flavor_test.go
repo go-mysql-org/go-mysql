@@ -25,6 +25,7 @@ func TestSyncerFlavor(t *testing.T) {
 		{"detect MariaDB", "", mariadbVersion, mysql.MariaDBFlavor, false},
 		{"MySQL", mysql.MySQLFlavor, "8.4.0", mysql.MySQLFlavor, false},
 		{"MariaDB", mysql.MariaDBFlavor, mariadbVersion, mysql.MariaDBFlavor, false},
+		{"MariaDB in mixed case", "MariaDB", mariadbVersion, mysql.MariaDBFlavor, false},
 		{"MySQL flavor on MariaDB", mysql.MySQLFlavor, mariadbVersion, mysql.MySQLFlavor, true},
 		{"MariaDB flavor on MySQL", mysql.MariaDBFlavor, "8.4.0", mysql.MariaDBFlavor, true},
 	} {

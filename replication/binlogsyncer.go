@@ -320,6 +320,7 @@ func NewBinlogSyncer(cfg BinlogSyncerConfig) *BinlogSyncer {
 	if cfg.EventCacheCount == 0 {
 		cfg.EventCacheCount = 10240
 	}
+	cfg.Flavor = strings.ToLower(cfg.Flavor)
 
 	// Clear the Password to avoid outputting it in logs.
 	pass := cfg.Password

@@ -15,6 +15,8 @@ func DetectFlavor(serverVersion string) string {
 	return MySQLFlavor
 }
 
+// ValidateFlavor returns an error if flavor is not [MySQLFlavor] or
+// [MariaDBFlavor], in any letter case.
 func ValidateFlavor(flavor string) error {
 	switch strings.ToLower(flavor) {
 	case MySQLFlavor:
