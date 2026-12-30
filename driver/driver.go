@@ -21,6 +21,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/utils"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 )
 
 var (
@@ -38,6 +39,8 @@ var (
 	_ sqldriver.Stmt               = &stmt{}
 	_ sqldriver.StmtExecContext    = &stmt{}
 	_ sqldriver.StmtQueryContext   = &stmt{}
+
+	_ sqldriver.RowsColumnTypeLength = &rows{}
 )
 
 var customTLSMutex sync.Mutex
@@ -572,6 +575,29 @@ func newRows(r *mysql.Resultset) (*rows, error) {
 
 func (r *rows) Columns() []string {
 	return r.columns
+}
+
+// ColumnTypeLength reports characters for VARCHAR and bytes for VARBINARY.
+func (r *rows) ColumnTypeLength(index int) (int64, bool) {
+	field := r.Fields[index]
+	if field.Type != mysql.MYSQL_TYPE_VAR_STRING && field.Type != mysql.MYSQL_TYPE_VARCHAR {
+		return 0, false
+	}
+
+	// The server sends the maximum byte length in the result character set.
+	collation, err := charset.GetCollationByID(int(field.Charset))
+	if err != nil {
+		return 0, false
+	}
+	cs, err := charset.GetCharsetInfo(collation.CharsetName)
+	if err != nil {
+		return 0, false
+	}
+	length, width := int64(field.ColumnLength), int64(cs.Maxlen)
+	if width <= 0 || length%width != 0 {
+		return 0, false
+	}
+	return length / width, true
 }
 
 func (r *rows) Close() error {

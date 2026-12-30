@@ -415,3 +415,14 @@ func TestUmarshal_event1(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint8(9), sv.ID)
 }
+
+func TestUnmarshalTruncated(t *testing.T) {
+	// a version, a size and a last non-ignorable field; {2, 8, 0} has a size of 4
+	for _, data := range [][]byte{nil, {2}, {2, 6}, {2, 8, 0}} {
+		require.Error(t, Unmarshal(data, &Message{}))
+	}
+	for _, data := range [][]byte{nil, {4}} {
+		require.Error(t, Unmarshal(data, &Format{}))
+	}
+	require.NoError(t, Unmarshal([]byte{2, 6, 0}, &Message{}))
+}

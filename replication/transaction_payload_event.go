@@ -47,6 +47,8 @@ type TransactionPayloadEvent struct {
 	// Events holds the events decoded from the payload. It stays empty when
 	// the parser defers payload decoding (see DecodeEvents).
 	Events []*BinlogEvent
+	// The inner events share one decompressed buffer. Count it once in the queue.
+	decompressedSize int
 
 	// deferred is set by Decode when the parser defers payload decoding.
 	// options is then a copy of the parser's options, taken in Decode, from
@@ -278,6 +280,9 @@ func (e *TransactionPayloadEvent) decodePayload() error {
 		offset += int(eventLength)
 	}
 
+	if len(e.Events) > 0 {
+		e.decompressedSize = cap(payloadUncompressed)
+	}
 	return nil
 }
 
@@ -446,9 +451,9 @@ func innerEventBufferSize(n, size int) int {
 }
 
 // parseInnerEvent parses the event at offset in the decompressed payload.
-// Some event decoders panic on malformed data. DecodeEvents runs on the
-// caller's goroutine, outside BinlogSyncer's recover, so a panic in the
-// parser becomes an error here.
+// A decode hook can panic, and so can the parser on malformed data.
+// DecodeEvents runs on the caller's goroutine, outside BinlogSyncer's recover,
+// so a panic in the parser becomes an error here.
 func parseInnerEvent(parser *BinlogParser, data []byte, offset uint64) (event *BinlogEvent, err error) {
 	defer func() {
 		if r := recover(); r != nil {

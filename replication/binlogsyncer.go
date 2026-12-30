@@ -211,6 +211,13 @@ type BinlogSyncerConfig struct {
 
 	EventCacheCount int
 
+	// EventCacheBytes limits the total capacity of RawData and decompressed
+	// buffers in the asynchronous event queue, in addition to EventCacheCount.
+	// An event larger than the limit can be queued on its own. Zero or negative
+	// disables the byte limit. This excludes other allocations for decoded
+	// values, the pending event, packet read-ahead and events held by the caller.
+	EventCacheBytes int
+
 	// FillZeroLogPos enables dynamic LogPos calculation for MariaDB.
 	// When enabled, automatically adds BINLOG_SEND_ANNOTATE_ROWS_EVENT flag
 	// to ensure correct position calculation in MariaDB 11.4+.
@@ -254,7 +261,8 @@ type EventHandler interface {
 
 // BinlogSyncer syncs binlog events from the server.
 type BinlogSyncer struct {
-	m sync.RWMutex
+	m         sync.RWMutex
+	closeOnce sync.Once
 
 	cfg BinlogSyncerConfig
 
@@ -341,18 +349,15 @@ func NewBinlogSyncer(cfg BinlogSyncerConfig) *BinlogSyncer {
 	return b
 }
 
-// Close closes the BinlogSyncer.
+// Close closes the BinlogSyncer. If it is being closed already, Close waits
+// for that to finish.
 func (b *BinlogSyncer) Close() {
-	b.m.Lock()
-	defer b.m.Unlock()
-
-	b.close()
+	b.closeOnce.Do(b.close)
 }
 
 func (b *BinlogSyncer) close() {
-	if b.isClosed() {
-		return
-	}
+	b.m.Lock()
+	defer b.m.Unlock()
 
 	b.cfg.Logger.Info("syncer is closing...")
 
@@ -379,7 +384,11 @@ func (b *BinlogSyncer) close() {
 		b.killLastConnection()
 	}
 
+	// onStream may be waiting for the lock in retrySync, so release it until
+	// onStream has ended.
+	b.m.Unlock()
 	b.wg.Wait()
+	b.m.Lock()
 
 	// evict the parser's cached zstd decoder
 	if b.parser != nil {
@@ -565,6 +574,9 @@ func (b *BinlogSyncer) startDumpStream() *BinlogStreamer {
 	b.running = true
 
 	s := NewBinlogStreamerWithChanSize(b.cfg.EventCacheCount)
+	if b.cfg.EventCacheBytes > 0 {
+		s.budget = &eventCacheBudget{limit: b.cfg.EventCacheBytes}
+	}
 
 	b.wg.Add(1)
 	go b.onStream(s)
@@ -612,9 +624,6 @@ func (b *BinlogSyncer) StartSync(pos mysql.Position) (*BinlogStreamer, error) {
 func (b *BinlogSyncer) StartSyncGTID(gset mysql.GTIDSet) (*BinlogStreamer, error) {
 	b.cfg.Logger.Info("begin to sync binlog from GTID set", slog.Any("GTID set", gset))
 
-	b.prevMySQLGTIDEvent = nil
-	b.prevGset = gset.Clone()
-
 	b.m.Lock()
 	defer b.m.Unlock()
 
@@ -622,13 +631,16 @@ func (b *BinlogSyncer) StartSyncGTID(gset mysql.GTIDSet) (*BinlogStreamer, error
 		return nil, errors.Trace(errSyncRunning)
 	}
 
-	// establishing network connection here and will start getting binlog events from "gset + 1", thus until first
-	// MariadbGTIDEvent/GTIDEvent event is received - we effectively do not have a "current GTID"
-	b.currGset = nil
-
 	if err := b.prepare(); err != nil {
 		return nil, errors.Trace(err)
 	}
+
+	// Set these only now: if the start is rejected, a stream may still use them.
+	b.prevMySQLGTIDEvent = nil
+	b.prevGset = gset.Clone()
+	// we will start getting binlog events from "gset + 1", thus until first
+	// MariadbGTIDEvent/GTIDEvent event is received - we effectively do not have a "current GTID"
+	b.currGset = nil
 
 	var err error
 	switch b.cfg.Flavor {
@@ -831,6 +843,11 @@ func (b *BinlogSyncer) retrySync() error {
 	b.m.Lock()
 	defer b.m.Unlock()
 
+	// Close may have canceled the syncer while we waited for the lock.
+	if b.isClosed() {
+		return errors.Trace(ErrSyncClosed)
+	}
+
 	b.parser.Reset()
 	b.prevMySQLGTIDEvent = nil
 
@@ -963,6 +980,11 @@ func (b *BinlogSyncer) onStream(s *BinlogStreamer) {
 				case <-time.After(time.Second):
 					b.retryCount++
 					if err = b.retrySync(); err != nil {
+						if errors.Cause(err) == ErrSyncClosed {
+							s.close()
+							return
+						}
+
 						if b.cfg.MaxReconnectAttempts > 0 && b.retryCount >= b.cfg.MaxReconnectAttempts {
 							b.cfg.Logger.Error(
 								"retry sync err, exceeded max retries",
@@ -1168,13 +1190,8 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 		if err != nil {
 			return errors.Trace(err)
 		}
-	} else {
-		// Asynchronous mode: send the event to the streamer channel
-		select {
-		case s.ch <- e:
-		case <-b.ctx.Done():
-			return errors.New("sync is being closed")
-		}
+	} else if err := s.addEvent(e, b.ctx.Done(), nil); err != nil {
+		return err
 	}
 
 	if needACK {

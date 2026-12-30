@@ -1024,7 +1024,8 @@ type RowsEvent struct {
 	needBitmap2 bool
 
 	// for mariadb *_COMPRESSED_EVENT_V1
-	compressed bool
+	compressed       bool
+	decompressedSize int
 
 	// raw event type associated with a RowsEvent
 	eventType EventType
@@ -1264,6 +1265,7 @@ func (e *RowsEvent) DecodeData(pos int, data []byte) (err2 error) {
 		if err2 != nil {
 			return err2
 		}
+		e.decompressedSize = cap(data)
 		pos = 0
 	}
 	// Without spare capacity, a length in the data that is too long cannot
@@ -2147,6 +2149,9 @@ type RowsQueryEvent struct {
 }
 
 func (e *RowsQueryEvent) Decode(data []byte) error {
+	if len(data) < 1 {
+		return errEventTruncated("RowsQueryEvent", "length")
+	}
 	// ignore length byte 1
 	e.Query = data[1:]
 	return nil
