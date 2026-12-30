@@ -1,7 +1,11 @@
 package canal
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
+	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +16,7 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
+	"github.com/go-mysql-org/go-mysql/server"
 	"github.com/go-mysql-org/go-mysql/test_util"
 )
 
@@ -491,6 +496,61 @@ func TestDropIndexExp(t *testing.T) {
 				require.Equal(t, baseTable, rtable)
 			}
 		}
+	}
+}
+
+// variablesHandler answers SHOW VARIABLES queries, and returns an error for a
+// variable that it doesn't have.
+type variablesHandler struct {
+	server.EmptyHandler
+	vars map[string]string
+}
+
+func (h variablesHandler) HandleQuery(query string) (*mysql.Result, error) {
+	for name, value := range h.vars {
+		if strings.Contains(query, "'"+name+"'") {
+			rs, err := mysql.BuildSimpleTextResultset([]string{"Variable_name", "Value"}, [][]any{{name, value}})
+			return mysql.NewResult(rs), err
+		}
+	}
+	return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, "unknown variable")
+}
+
+func TestNewCanalIgnoreTableCase(t *testing.T) {
+	tests := []struct {
+		name            string
+		vars            map[string]string
+		ignoreTableCase bool
+	}{
+		{name: "0", vars: map[string]string{"binlog_format": "ROW", "lower_case_table_names": "0"}, ignoreTableCase: false},
+		{name: "1", vars: map[string]string{"binlog_format": "ROW", "lower_case_table_names": "1"}, ignoreTableCase: true},
+		{name: "2", vars: map[string]string{"binlog_format": "ROW", "lower_case_table_names": "2"}, ignoreTableCase: true},
+		{name: "error", vars: map[string]string{"binlog_format": "ROW"}, ignoreTableCase: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := server.NewServer("8.0.11", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
+			cfg := NewDefaultConfig()
+			cfg.User = "root"
+			cfg.Dump.ExecutionPath = ""
+			cfg.Logger = slog.New(slog.DiscardHandler)
+			cfg.Dialer = func(context.Context, string, string) (net.Conn, error) {
+				clientConn, serverConn := net.Pipe()
+				go func() {
+					conn, err := srv.NewConn(serverConn, "root", "", variablesHandler{vars: tt.vars})
+					for err == nil {
+						err = conn.HandleCommand()
+					}
+				}()
+				return clientConn, nil
+			}
+
+			c, err := NewCanal(cfg)
+			require.NoError(t, err)
+			defer c.Close()
+			require.Equal(t, tt.ignoreTableCase, c.ignoreTableCase)
+		})
 	}
 }
 
