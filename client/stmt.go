@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/stmt"
@@ -208,6 +209,18 @@ func (s *Stmt) write(args ...any) error {
 		case json.RawMessage:
 			paramTypes[i] = []byte{mysql.MYSQL_TYPE_STRING}
 			paramValues[i] = append(mysql.PutLengthEncodedInt(uint64(len(v))), v...)
+		case time.Time:
+			// MariaDB only warns about other years, even in a DELETE.
+			if year := v.Year(); year < 0 || year > 9999 {
+				return fmt.Errorf("year %d out of range (0-9999)", year)
+			}
+			// The wall clock in v's own location; the zero value is the zero date.
+			t := "0000-00-00"
+			if !v.IsZero() {
+				t = v.Format("2006-01-02 15:04:05.999999")
+			}
+			paramTypes[i] = []byte{mysql.MYSQL_TYPE_STRING}
+			paramValues[i] = append(mysql.PutLengthEncodedInt(uint64(len(t))), t...)
 		default:
 			return fmt.Errorf("invalid argument type %T", args[i])
 		}

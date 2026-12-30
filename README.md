@@ -487,6 +487,15 @@ Valid values are `on` (default) and `off`.
 | --------- | --------- | ----------------------------------------------- |
 | string    | on        | user:pass@localhost/mydb?retries=off            |
 
+### time.Time Arguments
+
+A `time.Time` argument is sent as the wall clock in its own location, with
+microseconds, and is not converted to another time zone. The server reads a
+`TIMESTAMP` value in the session `time_zone`, so if the value's location differs
+from it, convert the value first, for example with `t.UTC()` for a UTC session.
+`time.Time{}` is sent as `0000-00-00`, which a date column rejects when both
+`NO_ZERO_DATE` and strict mode are enabled.
+
 ### Custom Driver Options
 
 The driver package exposes the function `SetDSNOptions`, allowing for modification of the
