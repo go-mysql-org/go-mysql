@@ -49,12 +49,10 @@ const (
 
 	// jsonbMaxDepth is the deepest nesting of arrays and objects that the
 	// decoder follows. It keeps a document from overflowing the goroutine
-	// stack, and it limits the cost of marshaling nested objects, which
-	// grows with the depth times the size of what they contain. It is not
-	// a MySQL limit: in-place updates with JSON_SET or JSON_REPLACE do not
-	// apply JSON_DOCUMENT_MAX_DEPTH (100) to the whole document, so MySQL
-	// can store deeper documents, and copies keep them. The decoder rejects
-	// those that go past this limit.
+	// stack. It is not a MySQL limit: in-place updates with JSON_SET or
+	// JSON_REPLACE do not apply JSON_DOCUMENT_MAX_DEPTH (100) to the whole
+	// document, so MySQL can store deeper documents, and copies keep them.
+	// The decoder rejects those that go past this limit.
 	jsonbMaxDepth = 1000
 )
 

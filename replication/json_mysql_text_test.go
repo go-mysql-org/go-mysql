@@ -409,7 +409,7 @@ func TestRenderJSONAsMySQLTextLargeArray(t *testing.T) {
 
 // TestRenderJSONAsMySQLTextNestedObject exercises a jsonObject value
 // nested inside another jsonObject. This is the path that would break
-// if jsonObject.MarshalJSON ever stopped recursing through marshalJSON
+// if jsonObject.MarshalJSONTo ever stopped recursing through MarshalEncode
 // (e.g. if a future change started writing leaf bytes directly).
 func TestRenderJSONAsMySQLTextNestedObject(t *testing.T) {
 	// Inner SMALL_OBJECT body for {"inner": 1}:

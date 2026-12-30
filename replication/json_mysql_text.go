@@ -3,6 +3,8 @@ package replication
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"math"
 	"strconv"
@@ -108,24 +110,26 @@ type jsonObject struct {
 	values []any
 }
 
-func (o jsonObject) MarshalJSON() ([]byte, error) {
-	var buf bytes.Buffer
-	buf.WriteByte('{')
-	for i, k := range o.keys {
-		if i > 0 {
-			buf.WriteByte(',')
-		}
-		buf.WriteByte('"')
-		writeJSONString(&buf, []byte(k))
-		buf.WriteString(`":`)
-		vb, err := marshalJSON(o.values[i])
-		if err != nil {
-			return nil, err
-		}
-		buf.Write(vb)
+// MarshalJSONTo writes o directly to enc. With MarshalJSON every level of a
+// nested object would check and copy the text of all levels below it.
+func (o jsonObject) MarshalJSONTo(enc *jsontext.Encoder) error {
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return err
 	}
-	buf.WriteByte('}')
-	return buf.Bytes(), nil
+	var key bytes.Buffer
+	for i, k := range o.keys {
+		key.Reset()
+		key.WriteByte('"')
+		writeJSONString(&key, []byte(k))
+		key.WriteByte('"')
+		if err := enc.WriteValue(key.Bytes()); err != nil {
+			return err
+		}
+		if err := json.MarshalEncode(enc, o.values[i]); err != nil {
+			return err
+		}
+	}
+	return enc.WriteToken(jsontext.EndObject)
 }
 
 // writeMySQLJSON writes a value that jsonBinaryDecoder returned in

@@ -23,5 +23,7 @@ var jsonMarshalOptions = json.JoinOptions(
 
 // marshalJSON returns the JSON text of a value from jsonBinaryDecoder.
 func marshalJSON(v any) ([]byte, error) {
-	return json.Marshal(v, jsonMarshalOptions)
+	// With &v the package uses its faster code for []any and map[string]any.
+	// With v it first copies every element of a []any to the heap.
+	return json.Marshal(&v, jsonMarshalOptions)
 }
