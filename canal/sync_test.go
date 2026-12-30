@@ -270,6 +270,59 @@ func TestHandleEventDDLClearsTableCache(t *testing.T) {
 	}
 }
 
+func TestHandleEventUnparsedQueryClearsTableCache(t *testing.T) {
+	tests := []struct {
+		name    string
+		query   string
+		cleared bool
+	}{
+		{name: "alter", query: "ALTER TABLE cities ADD COLUMN g POINT FIRST", cleared: true},
+		{name: "database", query: "alter table test.cities add column g point first", cleared: true},
+		{name: "backticks", query: "ALTER TABLE `test` . `cities` ADD COLUMN g POINT FIRST", cleared: true},
+		{name: "ansi_quotes", query: `ALTER TABLE "test"."cities" ADD COLUMN g INT FIRST`, cleared: true},
+		{name: "no_space", query: "ALTER TABLE`cities` ADD COLUMN g POINT FIRST", cleared: true},
+		{name: "no_space_if_exists", query: "ALTER TABLE IF EXISTS`cities` ADD COLUMN g POINT FIRST", cleared: true},
+		{name: "comments", query: "/* a */ -- b\n--\n# c\nALTER /* d */ TABLE test./**/cities ADD COLUMN g POINT FIRST", cleared: true},
+		{name: "executable_comment", query: "/*!50100 ALTER TABLE cities ADD COLUMN g POINT FIRST */", cleared: true},
+		{name: "mariadb_if_exists", query: "ALTER TABLE IF EXISTS cities ADD COLUMN i INT FIRST", cleared: true},
+		{name: "mariadb_online", query: "ALTER ONLINE TABLE cities ADD COLUMN i INT FIRST", cleared: true},
+		{name: "mariadb_or_replace", query: "CREATE OR REPLACE TABLE cities(id INT)", cleared: true},
+		{name: "mariadb_set_statement", query: "SET STATEMENT lock_wait_timeout=1 FOR ALTER TABLE cities ADD COLUMN i INT FIRST", cleared: true},
+		{name: "other_table", query: "ALTER TABLE towns ADD COLUMN g POINT AFTER cities", cleared: false},
+		{name: "longer_name", query: "ALTER TABLE cities2 ADD COLUMN g POINT FIRST", cleared: false},
+		{name: "other_database", query: "ALTER TABLE prod.cities ADD COLUMN g POINT FIRST", cleared: false},
+		{name: "trigger", query: "CREATE TRIGGER trg BEFORE INSERT ON cities FOR EACH ROW SET NEW.id = 1", cleared: false},
+		{name: "procedure", query: "/* a */ CREATE PROCEDURE p() /* b */ ALTER TABLE cities ADD COLUMN i INT FIRST", cleared: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &unparsedQueryRecorder{}
+			c := newQueryEventCanal(h)
+			c.cfg.DiscardNoMetaRowEvent = true
+			c.tables = map[string]*schema.Table{"test.cities": {Schema: "test", Name: "cities"}}
+			c.errorTablesGetTime = map[string]time.Time{"test.cities": time.Now()}
+
+			require.NoError(t, c.handleEvent(queryEvent(tt.query, 120)))
+			require.Equal(t, []string{tt.query}, h.queries)
+			if tt.cleared {
+				require.Empty(t, c.tables)
+				require.Empty(t, c.errorTablesGetTime)
+			} else {
+				require.Contains(t, c.tables, "test.cities")
+				require.Contains(t, c.errorTablesGetTime, "test.cities")
+			}
+		})
+	}
+}
+
+func TestFindAlteredTableQuotedName(t *testing.T) {
+	db, table, ok := findAlteredTable("ALTER TABLE `a.b`.`c``d \"é # -- /*` ADD COLUMN g POINT")
+	require.True(t, ok)
+	require.Equal(t, "a.b", db)
+	require.Equal(t, "c`d \"é # -- /*", table)
+}
+
 // The names can come from a DDL statement, for example in OnTableChanged.
 func TestSetTableCache(t *testing.T) {
 	for _, ignoreTableCase := range []bool{false, true} {

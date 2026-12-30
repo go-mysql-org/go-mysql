@@ -191,13 +191,22 @@ func (s *canalTestSuite) TestUnparsedQuery() {
 
 	s.execute("DROP TABLE IF EXISTS test.canal_test_unparsed")
 	s.execute("CREATE TABLE test.canal_test_unparsed (id int PRIMARY KEY)")
+	require.NoError(s.T(), s.c.CatchMasterPos(10*time.Second))
+	_, err := s.c.GetTable("test", "canal_test_unparsed")
+	require.NoError(s.T(), err)
+
 	// The parser does not support spatial column types.
 	query := "ALTER TABLE test.canal_test_unparsed ADD COLUMN g POINT"
 	s.execute(query)
 
-	err := s.c.CatchMasterPos(10 * time.Second)
+	err = s.c.CatchMasterPos(10 * time.Second)
 	require.NoError(s.T(), err)
 	require.Contains(s.T(), s.h.getUnparsedQueries(), query)
+
+	// The table was cached before the ALTER.
+	table, err := s.c.GetTable("test", "canal_test_unparsed")
+	require.NoError(s.T(), err)
+	require.Equal(s.T(), 1, table.FindColumn("g"))
 
 	s.execute("DROP TABLE test.canal_test_unparsed")
 }
