@@ -1,6 +1,8 @@
 package replication
 
 import (
+	"bytes"
+	"compress/zlib"
 	"net"
 	"testing"
 	"testing/synctest"
@@ -9,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-mysql-org/go-mysql/client"
+	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/packet"
 )
 
@@ -69,6 +72,76 @@ func TestEventCacheBytesMixedSizes(t *testing.T) {
 		ev, err = s.GetEvent(t.Context())
 		require.NoError(t, err)
 		require.Same(t, third, ev)
+	})
+}
+
+func TestEventCacheBytesCompressed(t *testing.T) {
+	check := func(t *testing.T, ev *BinlogEvent, extra int) {
+		t.Helper()
+		s := NewBinlogStreamerWithChanSize(1)
+		s.budget = &eventCacheBudget{limit: 1 << 20}
+		require.NoError(t, s.AddEventToStreamer(ev))
+		require.Equal(t, cap(ev.RawData)+extra, s.budget.used)
+		_, err := s.GetEvent(t.Context())
+		require.NoError(t, err)
+		require.Zero(t, s.budget.used)
+	}
+
+	t.Run("MySQL transaction", func(t *testing.T) {
+		raw := rawPayloadEvent(5000, ZSTD, uint64(len(fixtureStream(t))), newTestTransactionPayloadEvent().Payload)
+		p := payloadParser(false)
+		defer p.Close()
+		ev, err := p.Parse(raw)
+		require.NoError(t, err)
+		// All eight events share the buffer starting at the first event.
+		inner := ev.Event.(*TransactionPayloadEvent).Events
+		require.Len(t, inner, 8)
+		check(t, ev, cap(inner[0].RawData))
+		// The compressed event fits, but the decompressed payload does not.
+		b := eventCacheBudget{limit: cap(raw) + 1}
+		require.Equal(t, b.limit, b.charge(ev))
+
+		p.SetDeferTransactionPayloadDecoding(true)
+		ev, err = p.Parse(raw)
+		require.NoError(t, err)
+		check(t, ev, 0)
+	})
+
+	// MariaDB's zlib header with one byte for the uncompressed length.
+	compress := func(t *testing.T, data []byte) []byte {
+		t.Helper()
+		buf := bytes.NewBuffer([]byte{0x81, byte(len(data))})
+		w := zlib.NewWriter(buf)
+		_, err := w.Write(data)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		return buf.Bytes()
+	}
+	t.Run("MariaDB rows", func(t *testing.T) {
+		rows := &RowsEvent{
+			compressed:    true,
+			eventType:     MARIADB_WRITE_ROWS_COMPRESSED_EVENT_V1,
+			Table:         &TableMapEvent{ColumnType: []byte{mysql.MYSQL_TYPE_VARCHAR}, ColumnMeta: []uint16{255}},
+			ColumnCount:   1,
+			ColumnBitmap1: []byte{1},
+		}
+		data := []byte{0, 3, 'a', 'b', 'c'}
+		raw := compress(t, data)
+		require.NoError(t, rows.DecodeData(0, raw))
+		check(t, &BinlogEvent{RawData: raw, Event: rows}, len(data))
+	})
+	t.Run("MariaDB query", func(t *testing.T) {
+		query := []byte("CREATE TABLE t (i INT)")
+		raw := append(make([]byte, 14), compress(t, query)...)
+		e := &QueryEvent{compressed: true}
+		require.NoError(t, e.Decode(raw))
+		check(t, &BinlogEvent{RawData: raw, Event: e}, len(query))
+
+		// An ordinary query is a slice of RawData.
+		raw = append(make([]byte, 14), query...)
+		e = &QueryEvent{}
+		require.NoError(t, e.Decode(raw))
+		check(t, &BinlogEvent{RawData: raw, Event: e}, 0)
 	})
 }
 

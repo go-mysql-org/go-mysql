@@ -61,11 +61,16 @@ You can use it as a MySQL replica to sync binlog from master then do something, 
 
 `BinlogSyncerConfig.EventCacheCount` limits the number of events in the
 asynchronous queue (default 10240). Set `EventCacheBytes` to a positive value
-to also limit the sum of the capacities of queued `BinlogEvent.RawData` buffers.
-An event larger than the limit can be queued on its own.
+to limit the total capacity of queued `BinlogEvent.RawData` buffers and any
+buffers decompressed before queueing. This counts a MySQL transaction's
+decompressed payload once, even when many events share it. With
+`DeferTransactionPayloadDecoding`, only the compressed event is queued.
+MariaDB compressed rows and queries include their decompressed data.
 
-Decoded data, the pending event, packet read-ahead and events already returned
-to the caller are outside this limit. Synchronous handlers bypass the queue.
+An event larger than the limit can be queued on its own. Other allocations
+such as decoded row values, the pending event, packet read-ahead and events
+already returned to the caller are outside this limit. Synchronous handlers
+bypass the queue.
 
 ### Optional packet read-ahead
 

@@ -100,19 +100,13 @@ func (s *BinlogStreamer) AddEventToStreamer(ev *BinlogEvent) error {
 
 // The syncer stops on cancellation. Manual producers stop on a stream error.
 func (s *BinlogStreamer) addEvent(ev *BinlogEvent, done <-chan struct{}, errs <-chan error) error {
-	if s.budget != nil {
-		for {
-			wait := s.budget.reserve(ev)
-			if wait == nil {
-				break
-			}
-			select {
-			case <-wait:
-			case <-done:
-				return errors.New("sync is being closed")
-			case err := <-errs:
-				return err
-			}
+	for wait := s.reserve(ev); wait != nil; wait = s.reserve(ev) {
+		select {
+		case <-wait:
+		case <-done:
+			return errors.New("sync is being closed")
+		case err := <-errs:
+			return err
 		}
 	}
 
@@ -138,12 +132,32 @@ func (b *eventCacheBudget) charge(ev *BinlogEvent) int {
 	if ev == nil {
 		return 0
 	}
-	return min(cap(ev.RawData), b.limit)
+	var extra int
+	switch e := ev.Event.(type) {
+	case *TransactionPayloadEvent:
+		extra = e.decompressedSize
+	case *RowsEvent:
+		extra = e.decompressedSize
+	case *QueryEvent:
+		if e.compressed {
+			extra = cap(e.Query)
+		}
+	}
+	size := cap(ev.RawData)
+	// Cap the charge before adding the two capacities to avoid int overflow.
+	if extra >= b.limit-size {
+		return b.limit
+	}
+	return size + extra
 }
 
-// reserve charges the buffer or returns a channel to wait on before retrying.
+// reserve charges the buffers or returns a channel to wait on before retrying.
 // An oversized event takes the entire budget so it can still be delivered.
-func (b *eventCacheBudget) reserve(ev *BinlogEvent) <-chan struct{} {
+func (s *BinlogStreamer) reserve(ev *BinlogEvent) <-chan struct{} {
+	b := s.budget
+	if b == nil {
+		return nil
+	}
 	charge := b.charge(ev)
 	b.mu.Lock()
 	defer b.mu.Unlock()

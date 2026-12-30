@@ -210,11 +210,11 @@ type BinlogSyncerConfig struct {
 
 	EventCacheCount int
 
-	// EventCacheBytes limits the total capacity of RawData buffers in the
-	// asynchronous event queue, in addition to EventCacheCount. An event
-	// larger than the limit can be queued on its own. Zero or negative
-	// disables the byte limit. This excludes decoded data, the event waiting
-	// to be queued, packet read-ahead and events held by the caller.
+	// EventCacheBytes limits the total capacity of RawData and decompressed
+	// buffers in the asynchronous event queue, in addition to EventCacheCount.
+	// An event larger than the limit can be queued on its own. Zero or negative
+	// disables the byte limit. This excludes other allocations for decoded
+	// values, the pending event, packet read-ahead and events held by the caller.
 	EventCacheBytes int
 
 	// FillZeroLogPos enables dynamic LogPos calculation for MariaDB.

@@ -47,6 +47,8 @@ type TransactionPayloadEvent struct {
 	// Events holds the events decoded from the payload. It stays empty when
 	// the parser defers payload decoding (see DecodeEvents).
 	Events []*BinlogEvent
+	// The inner events share one decompressed buffer. Count it once in the queue.
+	decompressedSize int
 
 	// deferred is set by Decode when the parser defers payload decoding.
 	// options is then a copy of the parser's options, taken in Decode, from
@@ -278,6 +280,9 @@ func (e *TransactionPayloadEvent) decodePayload() error {
 		offset += int(eventLength)
 	}
 
+	if len(e.Events) > 0 {
+		e.decompressedSize = cap(payloadUncompressed)
+	}
 	return nil
 }
 
