@@ -46,3 +46,10 @@ func TestPosCompare(t *testing.T) {
 		require.Equal(t, 0, p.Compare(p))
 	}
 }
+
+func TestCompareBinlogFileNameNonNumericExtension(t *testing.T) {
+	require.Equal(t, -1, CompareBinlogFileName("my.binlog", "my.binlog2"))
+	require.Equal(t, 1, CompareBinlogFileName("my.binlog2", "my.binlog"))
+	require.Equal(t, 0, CompareBinlogFileName("my.binlog", "my.binlog"))
+	require.Equal(t, -1, CompareBinlogFileName("my.binlog", "mysql-bin.000001"))
+}
