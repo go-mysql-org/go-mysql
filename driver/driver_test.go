@@ -76,6 +76,10 @@ func (s *testDriverSuite) TestStmtTime() {
 	require.NoError(s.T(), err)
 	require.Equal(s.T(), "2026-01-02 15:04:05.123456", got)
 
+	err = s.db.Get(&got, "SELECT ?", time.Date(2026, 1, 2, 15, 4, 5, 123456789, zone))
+	require.NoError(s.T(), err)
+	require.Equal(s.T(), "2026-01-02 15:04:05.123456", got)
+
 	err = s.db.Get(&got, "SELECT ?", time.Time{})
 	require.NoError(s.T(), err)
 	require.Equal(s.T(), "0000-00-00", got)
