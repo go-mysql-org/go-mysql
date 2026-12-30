@@ -60,7 +60,9 @@ func CompareBinlogFileName(a, b string) int {
 
 		seq, err := strconv.Atoi(n[i+1:])
 		if err != nil {
-			panic(fmt.Sprintf("binlog file %s doesn't contain numeric extension", err))
+			// Not a numeric sequence extension (e.g. a base name
+			// containing a dot); compare the whole name as the base.
+			return n, 0
 		}
 		return n[:i], seq
 	}
