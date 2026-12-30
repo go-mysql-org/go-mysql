@@ -92,10 +92,14 @@ const (
 
 //nolint:revive // exported type renamed would be a breaking API change
 type (
+	// JsonDiff is one change in a partial update of a JSON column.
 	JsonDiff struct {
-		Op    JsonDiffOperation
-		Path  string
-		Value string
+		Op   JsonDiffOperation
+		Path string
+		// Value is the new value, or nil for JsonDiffOperationRemove. It shares
+		// memory with the event, see [RowsEvent]. It is not decoded, so a
+		// corrupted value is not an error. Value.String() returns it as text.
+		Value JSONBinary
 	}
 )
 
@@ -133,11 +137,11 @@ func (ds JsonDiffs) String() string {
 
 // JSONBinary is a JSON document in MySQL's binary format, byte for byte as
 // in the binlog. It keeps the types that JSON text cannot carry, such as
-// DECIMAL and DATETIME. See [BinlogSyncerConfig.JSONAsBinary].
+// DECIMAL and DATETIME. See [BinlogSyncerConfig.JSONAsBinary] and [JsonDiff].
 //
 // It shares memory with the event, see [RowsEvent]. fmt prints the text of
 // the document, and %x that text in hex; use []byte(b) for the raw bytes.
-// encoding/json writes the raw bytes as a base64 string; use
+// encoding/json writes the raw bytes as a base64 string, or null for nil; use
 // json.RawMessage(b.String()) to write the document.
 type JSONBinary []byte
 
@@ -762,11 +766,11 @@ func (d *jsonBinaryDecoder) decodeVariableLength(data []byte) (int, int) {
 	return 0, 0
 }
 
-func (e *RowsEvent) decodeJSONPartialBinary(data []byte) (JsonDiffs, error) {
+func decodeJSONPartialBinary(data []byte) (JsonDiffs, error) {
 	// Json_diff_vector::read_binary walks a diff vector until its bytes are consumed.
 	diffs := JsonDiffs{}
 	for len(data) > 0 {
-		diff, rest, err := e.decodeOneJSONDiff(data, len(diffs))
+		diff, rest, err := decodeOneJSONDiff(data)
 		if err != nil {
 			return nil, err
 		}
@@ -776,7 +780,7 @@ func (e *RowsEvent) decodeJSONPartialBinary(data []byte) (JsonDiffs, error) {
 	return diffs, nil
 }
 
-func (e *RowsEvent) decodeOneJSONDiff(data []byte, index int) (*JsonDiff, []byte, error) {
+func decodeOneJSONDiff(data []byte) (*JsonDiff, []byte, error) {
 	operationNumber := JsonDiffOperation(data[0])
 	switch operationNumber {
 	case JsonDiffOperationReplace:
@@ -805,14 +809,7 @@ func (e *RowsEvent) decodeOneJSONDiff(data []byte, index int) (*JsonDiff, []byte
 	if err != nil {
 		return nil, nil, err
 	}
-
-	// Cap the value at its own end so a JSONB offset cannot read the next diff.
-	decoded, err := e.decodeJSONBinary(value)
-	if err != nil {
-		// The path is left out: JSON keys can hold user data.
-		return nil, nil, fmt.Errorf("cannot read json diff value (diff %d, op %s, %d bytes): %w", index, operationNumber, len(value), err)
-	}
-	diff.Value = string(decoded)
+	diff.Value = value
 
 	return diff, data, nil
 }

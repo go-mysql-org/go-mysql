@@ -865,7 +865,7 @@ func TestRowsEventJSONAsBinary(t *testing.T) {
 		JSONBinary{JSONB_INT16, 0x01, 0x00},
 		[]byte{},
 		nil,
-		JsonDiffs{{Op: JsonDiffOperationReplace, Path: "$.a", Value: "1"}},
+		JsonDiffs{{Op: JsonDiffOperationReplace, Path: "$.a", Value: JSONBinary{JSONB_INT16, 0x01, 0x00}}},
 	}, e.Rows[0])
 
 	// Appending to the document does not write into the next column.
@@ -877,31 +877,26 @@ func TestRowsEventJSONAsBinary(t *testing.T) {
 	require.Contains(t, out.String(), "0:\"1\"\n1:\"\"\n2:<nil>\n3:json_diff(op:Replace path:$.a value:1)\n")
 }
 
-func TestJSONPartialBinaryInvalidValue(t *testing.T) {
-	for _, tc := range []struct {
-		value []byte
-		err   string
-	}{
-		{
-			value: []byte{JSONB_SMALL_ARRAY, 0x01, 0x00, 0x0b, 0x00, JSONB_SMALL_ARRAY, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00},
-			err:   "cannot read json diff value (diff 0, op Replace, 12 bytes): invalid value offset 0, must be within [7, 11)",
-		},
-		{
-			value: jsonbNestedArrays(jsonbMaxDepth + 1),
-			err:   "cannot read json diff value (diff 0, op Replace, 7005 bytes): JSON document is nested deeper than 1000 levels",
-		},
+// TestJsonDiffInvalidValue checks that a diff keeps its value as it is, also
+// when the value cannot be decoded.
+func TestJsonDiffInvalidValue(t *testing.T) {
+	for name, value := range map[string]JSONBinary{
+		"empty":        {},
+		"unknown type": {0x63, 0x00},
+		"bad offset":   {JSONB_SMALL_ARRAY, 0x01, 0x00, 0x0b, 0x00, JSONB_SMALL_ARRAY, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00},
+		"too deep":     jsonbNestedArrays(jsonbMaxDepth + 1),
 	} {
-		// JSON_REPLACE(j, '$.a', value)
-		diff := append([]byte{byte(JsonDiffOperationReplace), 3}, "$.a"...)
-		diff = append(diff, mysql.PutLengthEncodedInt(uint64(len(tc.value)))...)
-		diff = append(diff, tc.value...)
+		t.Run(name, func(t *testing.T) {
+			// JSON_REPLACE(j, '$.a', value)
+			data := append([]byte{byte(JsonDiffOperationReplace), 3}, "$.a"...)
+			data = append(data, mysql.PutLengthEncodedInt(uint64(len(value)))...)
+			data = append(data, value...)
 
-		_, err := (&RowsEvent{}).decodeJSONPartialBinary(diff)
-		require.EqualError(t, err, tc.err)
-
-		diffs, err := (&RowsEvent{ignoreJSONDecodeErr: true}).decodeJSONPartialBinary(diff)
-		require.NoError(t, err)
-		require.Equal(t, JsonDiffs{{Op: JsonDiffOperationReplace, Path: "$.a", Value: "null"}}, diffs)
+			diffs, err := decodeJSONPartialBinary(data)
+			require.NoError(t, err)
+			require.Equal(t, JsonDiffs{{Op: JsonDiffOperationReplace, Path: "$.a", Value: value}}, diffs)
+			require.Empty(t, diffs[0].Value.String())
+		})
 	}
 }
 
