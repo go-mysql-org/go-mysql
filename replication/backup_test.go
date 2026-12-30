@@ -94,6 +94,7 @@ func testBackup(t *testSyncerSuite, isSynchronous bool) {
 	} else {
 		// Ensure SynchronousEventHandler is nil for asynchronous mode
 		t.b.cfg.SynchronousEventHandler = nil
+		t.b.cfg.EventCacheBytes = 1 // Each event must be released before the next can be queued.
 	}
 
 	done := make(chan bool)

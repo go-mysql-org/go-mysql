@@ -1024,7 +1024,8 @@ type RowsEvent struct {
 	needBitmap2 bool
 
 	// for mariadb *_COMPRESSED_EVENT_V1
-	compressed bool
+	compressed       bool
+	decompressedSize int
 
 	// raw event type associated with a RowsEvent
 	eventType EventType
@@ -1264,6 +1265,7 @@ func (e *RowsEvent) DecodeData(pos int, data []byte) (err2 error) {
 		if err2 != nil {
 			return err2
 		}
+		e.decompressedSize = cap(data)
 		pos = 0
 	}
 	// Without spare capacity, a length in the data that is too long cannot
@@ -1666,7 +1668,7 @@ func (e *RowsEvent) decodeValue(data []byte, tp byte, meta uint16, isPartial boo
 		// Check it before the empty-document branch, which returns []byte{}.
 		if isPartial {
 			var diffs JsonDiffs
-			diffs, err = e.decodeJSONPartialBinary(data[meta:n])
+			diffs, err = decodeJSONPartialBinary(data[meta:n])
 			if err == nil {
 				v = diffs
 			}

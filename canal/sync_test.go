@@ -2,8 +2,10 @@ package canal
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
+	"github.com/go-mysql-org/go-mysql/schema"
 )
 
 func TestGetShowBinaryLogQuery(t *testing.T) {
@@ -33,6 +36,42 @@ func TestGetShowBinaryLogQuery(t *testing.T) {
 		t.Run(tt.flavor+"_"+tt.serverVersion, func(t *testing.T) {
 			got := getShowBinaryLogQuery(tt.flavor, tt.serverVersion)
 			require.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func TestReplicationDelay(t *testing.T) {
+	const day = 24 * 60 * 60
+	yesterday := uint32(time.Now().Unix()) - day
+	tests := []struct {
+		eventType replication.EventType
+		timestamp uint32
+		delay     uint32
+	}{
+		{replication.XID_EVENT, yesterday, day},
+		// These aren't changes, so the delay stays at 5.
+		{replication.HEARTBEAT_EVENT, 0, 5},
+		{replication.HEARTBEAT_LOG_EVENT_V2, 0, 5},
+		{replication.ROTATE_EVENT, 0, 5},
+		{replication.ROTATE_EVENT, yesterday, 5},
+		{replication.STOP_EVENT, yesterday, 5},
+		{replication.FORMAT_DESCRIPTION_EVENT, yesterday, 5},
+		{replication.PREVIOUS_GTIDS_EVENT, yesterday, 5},
+		{replication.MARIADB_GTID_LIST_EVENT, 0, 5},
+		{replication.MARIADB_GTID_LIST_EVENT, yesterday, 5},
+		{replication.MARIADB_BINLOG_CHECKPOINT_EVENT, yesterday, 5},
+		{replication.MARIADB_START_ENCRYPTION_EVENT, yesterday, 5},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.eventType.String(), func(t *testing.T) {
+			c := &Canal{}
+			c.delay.Store(5)
+			c.updateReplicationDelay(&replication.BinlogEvent{Header: &replication.EventHeader{
+				EventType: tt.eventType,
+				Timestamp: tt.timestamp,
+			}})
+			require.InDelta(t, tt.delay, c.GetDelay(), 2)
 		})
 	}
 }
@@ -190,6 +229,73 @@ func TestHandleEventGTID(t *testing.T) {
 			err := c.handleEvent(&replication.BinlogEvent{Header: &replication.EventHeader{}, Event: tt.event})
 			require.NoError(t, err)
 			require.Equal(t, []string{tt.expected}, h.gtids)
+		})
+	}
+}
+
+// A DDL statement keeps the letter case it was written with, which can be another
+// one than in the rows events.
+func TestHandleEventDDLClearsTableCache(t *testing.T) {
+	tests := []struct {
+		name            string
+		ignoreTableCase bool
+		query           string
+		cleared         bool
+	}{
+		{name: "same_case", query: "ALTER TABLE cities DROP COLUMN email", cleared: true},
+		{name: "other_case_is_another_table", query: "ALTER TABLE Cities DROP COLUMN email", cleared: false},
+		{name: "ignore_table_case", ignoreTableCase: true, query: "ALTER TABLE Cities DROP COLUMN email", cleared: true},
+		{name: "ignore_database_case", ignoreTableCase: true, query: "ALTER TABLE Test.cities DROP COLUMN email", cleared: true},
+		{name: "ignore_case_not_ascii", ignoreTableCase: true, query: "ALTER TABLE CİTİES DROP COLUMN email", cleared: true},
+		{name: "ignore_case_other_table", ignoreTableCase: true, query: "ALTER TABLE Cities2 DROP COLUMN email", cleared: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newQueryEventCanal(&DummyEventHandler{})
+			c.cfg.DiscardNoMetaRowEvent = true
+			c.ignoreTableCase = tt.ignoreTableCase
+			c.tables = map[string]*schema.Table{"test.cities": {Schema: "test", Name: "cities"}}
+			c.errorTablesGetTime = map[string]time.Time{"test.cities": time.Now()}
+
+			require.NoError(t, c.handleEvent(queryEvent(tt.query, 120)))
+			if tt.cleared {
+				require.Empty(t, c.tables)
+				require.Empty(t, c.errorTablesGetTime)
+			} else {
+				require.Contains(t, c.tables, "test.cities")
+				require.Contains(t, c.errorTablesGetTime, "test.cities")
+			}
+		})
+	}
+}
+
+// The names can come from a DDL statement, for example in OnTableChanged.
+func TestSetTableCache(t *testing.T) {
+	for _, ignoreTableCase := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ignore_case_%t", ignoreTableCase), func(t *testing.T) {
+			c := newQueryEventCanal(&DummyEventHandler{})
+			c.cfg.DiscardNoMetaRowEvent = true
+			c.ignoreTableCase = ignoreTableCase
+			c.tables = map[string]*schema.Table{}
+			c.errorTablesGetTime = map[string]time.Time{"test.cities": time.Now(), "Test.Cities": time.Now()}
+
+			table := &schema.Table{Schema: "Test", Name: "Cities"}
+			c.SetTableCache([]byte("Test"), []byte("Cities"), table)
+
+			got, err := c.GetTable("Test", "Cities")
+			require.NoError(t, err)
+			require.Same(t, table, got)
+
+			// The rows events have the names in lowercase if the case is ignored.
+			got, err = c.GetTable("test", "cities")
+			if !ignoreTableCase {
+				require.ErrorIs(t, err, schema.ErrMissingTableMeta)
+				return
+			}
+			require.NoError(t, err)
+			require.Same(t, table, got)
+			require.Empty(t, c.errorTablesGetTime)
 		})
 	}
 }
