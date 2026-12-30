@@ -434,7 +434,7 @@ func (e *TableMapEvent) decodeDefaultCharset(v []byte) (ret []uint64, err error)
 		return ret, err
 	}
 	if len(ret)%2 != 1 {
-		return nil, errors.Errorf("Expect odd item in DefaultCharset but got %d", len(ret))
+		return nil, errors.Errorf("expect odd item in DefaultCharset but got %d", len(ret))
 	}
 	return ret, err
 }
@@ -453,7 +453,7 @@ func (e *TableMapEvent) decodeColumnNames(v []byte) error {
 	}
 
 	if len(e.ColumnName) != int(e.ColumnCount) {
-		return errors.Errorf("Expect %d column names but got %d", e.ColumnCount, len(e.ColumnName))
+		return errors.Errorf("expect %d column names but got %d", e.ColumnCount, len(e.ColumnName))
 	}
 	return nil
 }

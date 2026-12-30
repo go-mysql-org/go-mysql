@@ -375,7 +375,7 @@ func (pool *Pool) createNewConnection() (Connection, error) {
 
 	connection.conn, err = pool.connect()
 	if err != nil {
-		return Connection{}, errors.Errorf(`Could not connect to mysql: %s`, err)
+		return Connection{}, errors.Errorf(`could not connect to mysql: %s`, err)
 	}
 	connection.lastUseAt = pool.nowTs()
 

@@ -21,7 +21,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/utils"
 )
 
-var errSyncRunning = errors.New("Sync is running, must Close first")
+var errSyncRunning = errors.New("sync is running, must close first")
 
 // BinlogSyncerConfig is the configuration for BinlogSyncer.
 type BinlogSyncerConfig struct {

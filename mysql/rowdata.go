@@ -213,7 +213,7 @@ func (p RowData) ParseBinary(f []*Field, dst []FieldValue) ([]FieldValue, error)
 			}
 
 		default:
-			return nil, errors.Errorf("Stmt Unknown FieldType %d %s", f[i].Type, f[i].Name)
+			return nil, errors.Errorf("stmt unknown field type %d %s", f[i].Type, f[i].Name)
 		}
 	}
 

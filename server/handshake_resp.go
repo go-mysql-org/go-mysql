@@ -105,7 +105,7 @@ func (c *Conn) decodeFirstPart(data []byte) (newData []byte, pos int, err error)
 	// is this a SSLRequest packet?
 	if len(data) == (4 + 4 + 1 + 23) {
 		if c.serverConf.capability&mysql.CLIENT_SSL == 0 {
-			return nil, 0, errors.Errorf("The host '%s' does not support SSL connections", c.RemoteAddr().String())
+			return nil, 0, errors.Errorf("the host '%s' does not support SSL connections", c.RemoteAddr().String())
 		}
 		// switch to TLS
 		tlsConn := tls.Server(c.Conn.Conn, c.serverConf.tlsConfig)

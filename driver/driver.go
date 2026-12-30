@@ -210,7 +210,7 @@ func (ci Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 				// See description for "true".
 				configuredOptions = append(configuredOptions, UseSslSkipVerifyOption)
 			default:
-				return nil, errors.Errorf("Supported options for %s are true,false,custom or skip-verify", key)
+				return nil, errors.Errorf("supported options for %s are true,false,custom or skip-verify", key)
 			}
 		case "timeout":
 			if timeout, err = time.ParseDuration(value); err != nil {
@@ -649,7 +649,7 @@ func SetCustomTLSConfig(dsn string, caPem []byte, certPem []byte, keyPem []byte,
 		// A DSN without a scheme, or with tcp(host:port).
 		ci, err := ParseDSN(dsn)
 		if err != nil || ci.Addr == "" {
-			return errors.Errorf("Unable to parse DSN. Need to extract address to use as key for storing custom TLS config")
+			return errors.Errorf("unable to parse DSN, need to extract address to use as key for storing custom TLS config")
 		}
 		addr = ci.Addr
 	}
