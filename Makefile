@@ -2,7 +2,7 @@ all: build
 
 GO111MODULE=on
 MYSQL_VERSION ?= 8.0
-MARIADB_VERSION ?= 11.8.8
+MARIADB_VERSION ?= 11.8.10
 GO ?= go
 
 build:

@@ -44,9 +44,9 @@ jobs:
         run: |
           sudo apt-get install -y make gcc
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
       - name: Run tests
@@ -59,9 +59,10 @@ jobs:
     strategy:
       matrix:
         mysql_version:
-          - 8.0.45
-          - 8.4.8
-          - 9.7.0
+          - 8.0.46
+          - 8.4.13
+          - 9.7.4
+          - 26.10.0
     name: Tests with MySQL ${{ matrix.mysql_version }}
     runs-on: ubuntu-latest
     services:
@@ -83,9 +84,9 @@ jobs:
         run: |
           sudo apt-get install -y make gcc
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: stable
       - name: Run tests
@@ -100,17 +101,18 @@ jobs:
       fail-fast: false
       matrix:
         mariadb_version:
-          - 10.11.18
-          - 11.4.12
-          - 11.8.8
+          - 10.11.20
+          - 11.4.14
+          - 11.8.10
+          - 12.3.4
     name: Tests with MariaDB ${{ matrix.mariadb_version }}
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: stable
       - name: Install test dependencies
@@ -132,8 +134,8 @@ jobs:
     name: golangci
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           # Not newer than the Go version that the pinned linter below is built with.
           go-version: "1.27"
@@ -158,9 +160,9 @@ jobs:
         run: |
           sudo apt-get install -y make gcc
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: stable
 
