@@ -2,12 +2,12 @@ package mysql
 
 import (
 	"database/sql/driver"
+	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/pingcap/errors"
 
 	"github.com/go-mysql-org/go-mysql/utils"
 )
@@ -52,7 +52,7 @@ func FormatTextValue(value any) ([]byte, error) {
 	case nil:
 		return nil, nil
 	default:
-		return nil, errors.Errorf("invalid type %T", value)
+		return nil, fmt.Errorf("invalid type %T", value)
 	}
 }
 
@@ -146,7 +146,7 @@ func toBinaryDate(t time.Time) ([]byte, error) {
 	// MySQL DATE/DATETIME cap at year 9999 and the wire year is a 2-byte
 	// unsigned int. https://dev.mysql.com/doc/refman/8.0/en/datetime.html
 	if year < 0 || year > 9999 {
-		return nil, errors.Errorf("year %d out of range (0-9999)", year)
+		return nil, fmt.Errorf("year %d out of range (0-9999)", year)
 	}
 	return packDate(uint16(year), uint8(t.Month()), uint8(t.Day())), nil
 }
@@ -173,7 +173,7 @@ func toBinaryDateTime(t time.Time) ([]byte, error) {
 	}
 	year := t.Year()
 	if year < 0 || year > 9999 {
-		return nil, errors.Errorf("year %d out of range (0-9999)", year)
+		return nil, fmt.Errorf("year %d out of range (0-9999)", year)
 	}
 	return packDateTime(
 		uint16(year), uint8(t.Month()), uint8(t.Day()),
@@ -186,14 +186,14 @@ func toBinaryDateTime(t time.Time) ([]byte, error) {
 // by ParseBinary) into the wire's packed format. Empty input is rejected.
 func parseDateString(s string) ([]byte, error) {
 	if s == "" {
-		return nil, errors.Errorf("invalid DATE: empty string")
+		return nil, errors.New("invalid DATE: empty string")
 	}
 	if s == "0000-00-00" {
 		return []byte{0}, nil
 	}
 	year, month, day, err := parseYMD(s)
 	if err != nil {
-		return nil, errors.Wrapf(err, "invalid DATE %q", s)
+		return nil, fmt.Errorf("invalid DATE %q: %w", s, err)
 	}
 	return packDate(year, month, day), nil
 }
@@ -202,7 +202,7 @@ func parseDateString(s string) ([]byte, error) {
 // DATETIME / TIMESTAMP string into the wire's packed format.
 func parseDateTimeString(s string) ([]byte, error) {
 	if s == "" {
-		return nil, errors.Errorf("invalid DATETIME: empty string")
+		return nil, errors.New("invalid DATETIME: empty string")
 	}
 	// Fast-path the canonical zero sentinels. Other zero-fraction widths
 	// fall through to packDateTime, which collapses all-zero values to []byte{0}.
@@ -213,11 +213,11 @@ func parseDateTimeString(s string) ([]byte, error) {
 	if hasSpace && timePart == "" {
 		// Reject "YYYY-MM-DD " with trailing whitespace; otherwise we
 		// silently emit a date-only encoding for malformed input.
-		return nil, errors.Errorf("invalid DATETIME %q: trailing whitespace without time part", s)
+		return nil, fmt.Errorf("invalid DATETIME %q: trailing whitespace without time part", s)
 	}
 	year, month, day, err := parseYMD(datePart)
 	if err != nil {
-		return nil, errors.Wrapf(err, "invalid DATETIME %q", s)
+		return nil, fmt.Errorf("invalid DATETIME %q: %w", s, err)
 	}
 	var hour uint32
 	var minute, sec uint8
@@ -225,10 +225,10 @@ func parseDateTimeString(s string) ([]byte, error) {
 	if timePart != "" {
 		hour, minute, sec, micro, err = parseHMSFraction(timePart)
 		if err != nil {
-			return nil, errors.Wrapf(err, "invalid DATETIME %q", s)
+			return nil, fmt.Errorf("invalid DATETIME %q: %w", s, err)
 		}
 		if hour > 23 {
-			return nil, errors.Errorf("invalid DATETIME %q: hour %d out of range", s, hour)
+			return nil, fmt.Errorf("invalid DATETIME %q: hour %d out of range", s, hour)
 		}
 	}
 	return packDateTime(year, month, day, uint8(hour), minute, sec, micro), nil
@@ -239,7 +239,7 @@ func parseDateTimeString(s string) ([]byte, error) {
 // days plus an in-day hour.
 func parseTimeString(s string) ([]byte, error) {
 	if s == "" {
-		return nil, errors.Errorf("invalid TIME: empty string")
+		return nil, errors.New("invalid TIME: empty string")
 	}
 	// Fast-path the canonical zero sentinels. packTime collapses any all-zero
 	// value to []byte{0}, so "-00:00:00" still produces the right wire bytes.
@@ -252,18 +252,18 @@ func parseTimeString(s string) ([]byte, error) {
 	}
 	hour, minute, sec, micro, err := parseHMSFraction(s)
 	if err != nil {
-		return nil, errors.Wrapf(err, "invalid TIME %q", s)
+		return nil, fmt.Errorf("invalid TIME %q: %w", s, err)
 	}
 	if hour > 838 {
 		// MySQL TIME range is -838:59:59 to 838:59:59.
-		return nil, errors.Errorf("invalid TIME %q: hours %d exceed MySQL TIME maximum of 838", s, hour)
+		return nil, fmt.Errorf("invalid TIME %q: hours %d exceed MySQL TIME maximum of 838", s, hour)
 	}
 	return packTime(negative, hour/24, uint8(hour%24), minute, sec, micro), nil
 }
 
 func parseYMD(s string) (uint16, uint8, uint8, error) {
 	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
-		return 0, 0, 0, errors.Errorf("expected YYYY-MM-DD")
+		return 0, 0, 0, errors.New("expected YYYY-MM-DD")
 	}
 	year, err := strconv.ParseUint(s[0:4], 10, 16)
 	if err != nil {
@@ -271,11 +271,11 @@ func parseYMD(s string) (uint16, uint8, uint8, error) {
 	}
 	month, err := strconv.ParseUint(s[5:7], 10, 8)
 	if err != nil || month > 12 {
-		return 0, 0, 0, errors.Errorf("month out of range")
+		return 0, 0, 0, errors.New("month out of range")
 	}
 	day, err := strconv.ParseUint(s[8:10], 10, 8)
 	if err != nil || day > 31 {
-		return 0, 0, 0, errors.Errorf("day out of range")
+		return 0, 0, 0, errors.New("day out of range")
 	}
 	return uint16(year), uint8(month), uint8(day), nil
 }
@@ -285,29 +285,29 @@ func parseYMD(s string) (uint16, uint8, uint8, error) {
 func parseHMSFraction(s string) (uint32, uint8, uint8, uint32, error) {
 	hms, frac, hasDot := strings.Cut(s, ".")
 	if hasDot && frac == "" {
-		return 0, 0, 0, 0, errors.Errorf("trailing dot without fractional digits")
+		return 0, 0, 0, 0, errors.New("trailing dot without fractional digits")
 	}
 	parts := strings.Split(hms, ":")
 	if len(parts) != 3 {
-		return 0, 0, 0, 0, errors.Errorf("expected HH:MM:SS")
+		return 0, 0, 0, 0, errors.New("expected HH:MM:SS")
 	}
 	hour, err := strconv.ParseUint(parts[0], 10, 32)
 	if err != nil {
-		return 0, 0, 0, 0, errors.Wrap(err, "hour")
+		return 0, 0, 0, 0, fmt.Errorf("hour: %w", err)
 	}
 	minute, err := strconv.ParseUint(parts[1], 10, 8)
 	if err != nil {
-		return 0, 0, 0, 0, errors.Wrap(err, "minute")
+		return 0, 0, 0, 0, fmt.Errorf("minute: %w", err)
 	}
 	if minute > 59 {
-		return 0, 0, 0, 0, errors.Errorf("minute %d out of range", minute)
+		return 0, 0, 0, 0, fmt.Errorf("minute %d out of range", minute)
 	}
 	sec, err := strconv.ParseUint(parts[2], 10, 8)
 	if err != nil {
-		return 0, 0, 0, 0, errors.Wrap(err, "second")
+		return 0, 0, 0, 0, fmt.Errorf("second: %w", err)
 	}
 	if sec > 59 {
-		return 0, 0, 0, 0, errors.Errorf("second %d out of range", sec)
+		return 0, 0, 0, 0, fmt.Errorf("second %d out of range", sec)
 	}
 	var micro uint32
 	if frac != "" {
@@ -322,11 +322,11 @@ func parseHMSFraction(s string) (uint32, uint8, uint8, uint32, error) {
 func parseMicroseconds(s string) (uint32, error) {
 	if len(s) > 6 {
 		// MySQL fractional seconds top out at 6 digits.
-		return 0, errors.Errorf("invalid microseconds %q: more than 6 digits", s)
+		return 0, fmt.Errorf("invalid microseconds %q: more than 6 digits", s)
 	}
 	n, err := strconv.ParseUint(s, 10, 32)
 	if err != nil {
-		return 0, errors.Wrapf(err, "invalid microseconds %q", s)
+		return 0, fmt.Errorf("invalid microseconds %q: %w", s, err)
 	}
 	// Left-align the fraction to microseconds: ".5" is 500000 µs, not 5.
 	for i := len(s); i < 6; i++ {
@@ -368,16 +368,16 @@ func coerceInt(value any) (int64, error) {
 		return int64(v), nil
 	case uint:
 		if uint64(v) > math.MaxInt64 {
-			return 0, errors.Errorf("uint %d overflows int64", v)
+			return 0, fmt.Errorf("uint %d overflows int64", v)
 		}
 		return int64(v), nil
 	case uint64:
 		if v > math.MaxInt64 {
-			return 0, errors.Errorf("uint64 %d overflows int64", v)
+			return 0, fmt.Errorf("uint64 %d overflows int64", v)
 		}
 		return int64(v), nil
 	default:
-		return 0, errors.Errorf("cannot coerce %T to integer", value)
+		return 0, fmt.Errorf("cannot coerce %T to integer", value)
 	}
 }
 
@@ -385,27 +385,27 @@ func coerceUint(value any) (uint64, error) {
 	switch v := value.(type) {
 	case int8:
 		if v < 0 {
-			return 0, errors.Errorf("negative value %d for unsigned column", v)
+			return 0, fmt.Errorf("negative value %d for unsigned column", v)
 		}
 		return uint64(v), nil
 	case int16:
 		if v < 0 {
-			return 0, errors.Errorf("negative value %d for unsigned column", v)
+			return 0, fmt.Errorf("negative value %d for unsigned column", v)
 		}
 		return uint64(v), nil
 	case int32:
 		if v < 0 {
-			return 0, errors.Errorf("negative value %d for unsigned column", v)
+			return 0, fmt.Errorf("negative value %d for unsigned column", v)
 		}
 		return uint64(v), nil
 	case int:
 		if v < 0 {
-			return 0, errors.Errorf("negative value %d for unsigned column", v)
+			return 0, fmt.Errorf("negative value %d for unsigned column", v)
 		}
 		return uint64(v), nil
 	case int64:
 		if v < 0 {
-			return 0, errors.Errorf("negative value %d for unsigned column", v)
+			return 0, fmt.Errorf("negative value %d for unsigned column", v)
 		}
 		return uint64(v), nil
 	case uint8:
@@ -419,7 +419,7 @@ func coerceUint(value any) (uint64, error) {
 	case uint64:
 		return v, nil
 	default:
-		return 0, errors.Errorf("cannot coerce %T to unsigned integer", value)
+		return 0, fmt.Errorf("cannot coerce %T to unsigned integer", value)
 	}
 }
 
@@ -452,7 +452,7 @@ func coerceFloat64(value any) (float64, error) {
 	case uint64:
 		return float64(v), nil
 	default:
-		return 0, errors.Errorf("cannot coerce %T to float", value)
+		return 0, fmt.Errorf("cannot coerce %T to float", value)
 	}
 }
 
@@ -463,7 +463,7 @@ func encodeIntegerColumn(field *Field, value any) ([]byte, error) {
 	// for TINY (encoded as 1/0) and reject for wider integer types.
 	if b, ok := value.(bool); ok {
 		if field.Type != MYSQL_TYPE_TINY {
-			return nil, errors.Errorf("EncodeBinaryFieldValue: bool input not supported for column type %d (only TINY)", field.Type)
+			return nil, fmt.Errorf("EncodeBinaryFieldValue: bool input not supported for column type %d (only TINY)", field.Type)
 		}
 		if b {
 			return []byte{1}, nil
@@ -488,7 +488,7 @@ func encodeIntegerColumn(field *Field, value any) ([]byte, error) {
 	case MYSQL_TYPE_LONGLONG:
 		width, smin, smax, umax = 8, math.MinInt64, math.MaxInt64, math.MaxUint64
 	default:
-		return nil, errors.Errorf("not an integer type: %d", field.Type)
+		return nil, fmt.Errorf("not an integer type: %d", field.Type)
 	}
 	// MySQL YEAR is always unsigned (range 1901–2155 plus sentinel 0000), so
 	// force the unsigned path even if the caller forgot UNSIGNED_FLAG.
@@ -496,19 +496,19 @@ func encodeIntegerColumn(field *Field, value any) ([]byte, error) {
 	if unsigned {
 		u, err := coerceUint(value)
 		if err != nil {
-			return nil, errors.Wrapf(err, "EncodeBinaryFieldValue (type %d)", field.Type)
+			return nil, fmt.Errorf("EncodeBinaryFieldValue (type %d): %w", field.Type, err)
 		}
 		if u > umax {
-			return nil, errors.Errorf("EncodeBinaryFieldValue (type %d): value %d exceeds unsigned max %d", field.Type, u, umax)
+			return nil, fmt.Errorf("EncodeBinaryFieldValue (type %d): value %d exceeds unsigned max %d", field.Type, u, umax)
 		}
 		return Uint64ToBytes(u)[:width], nil
 	}
 	i, err := coerceInt(value)
 	if err != nil {
-		return nil, errors.Wrapf(err, "EncodeBinaryFieldValue (type %d)", field.Type)
+		return nil, fmt.Errorf("EncodeBinaryFieldValue (type %d): %w", field.Type, err)
 	}
 	if i < smin || i > smax {
-		return nil, errors.Errorf("EncodeBinaryFieldValue (type %d): value %d out of range [%d, %d]", field.Type, i, smin, smax)
+		return nil, fmt.Errorf("EncodeBinaryFieldValue (type %d): value %d out of range [%d, %d]", field.Type, i, smin, smax)
 	}
 	return Uint64ToBytes(uint64(i))[:width], nil
 }
@@ -522,14 +522,14 @@ func encodeIntegerColumn(field *Field, value any) ([]byte, error) {
 // MYSQL_TYPE_NULL.
 func EncodeBinaryFieldValue(field *Field, value any) ([]byte, error) {
 	if field == nil {
-		return nil, errors.Errorf("EncodeBinaryFieldValue: nil field")
+		return nil, errors.New("EncodeBinaryFieldValue: nil field")
 	}
 	if field.Type == MYSQL_TYPE_NULL {
 		return nil, nil
 	}
 	value, err := unwrapDriverValue(value)
 	if err != nil {
-		return nil, errors.Wrap(err, "EncodeBinaryFieldValue")
+		return nil, fmt.Errorf("EncodeBinaryFieldValue: %w", err)
 	}
 	if value == nil {
 		return nil, nil
@@ -543,20 +543,20 @@ func EncodeBinaryFieldValue(field *Field, value any) ([]byte, error) {
 	case MYSQL_TYPE_FLOAT:
 		f, err := coerceFloat64(value)
 		if err != nil {
-			return nil, errors.Wrap(err, "EncodeBinaryFieldValue (FLOAT)")
+			return nil, fmt.Errorf("EncodeBinaryFieldValue (FLOAT): %w", err)
 		}
 		f32 := float32(f)
 		// Reject finite inputs that overflow float32 to ±Inf; preserve
 		// genuine ±Inf and NaN. Underflow narrows to 0, matching MySQL.
 		if math.IsInf(float64(f32), 0) && !math.IsInf(f, 0) {
-			return nil, errors.Errorf("EncodeBinaryFieldValue (FLOAT): value %g exceeds float32 range", f)
+			return nil, fmt.Errorf("EncodeBinaryFieldValue (FLOAT): value %g exceeds float32 range", f)
 		}
 		return Uint32ToBytes(math.Float32bits(f32)), nil
 
 	case MYSQL_TYPE_DOUBLE:
 		f, err := coerceFloat64(value)
 		if err != nil {
-			return nil, errors.Wrap(err, "EncodeBinaryFieldValue (DOUBLE)")
+			return nil, fmt.Errorf("EncodeBinaryFieldValue (DOUBLE): %w", err)
 		}
 		return Uint64ToBytes(math.Float64bits(f)), nil
 
@@ -574,7 +574,7 @@ func EncodeBinaryFieldValue(field *Field, value any) ([]byte, error) {
 		case string:
 			return PutLengthEncodedString(utils.StringToByteSlice(v)), nil
 		default:
-			return nil, errors.Errorf("EncodeBinaryFieldValue: unsupported value type %T for field type %d", value, field.Type)
+			return nil, fmt.Errorf("EncodeBinaryFieldValue: unsupported value type %T for field type %d", value, field.Type)
 		}
 
 	case MYSQL_TYPE_DATE, MYSQL_TYPE_NEWDATE:
@@ -589,7 +589,7 @@ func EncodeBinaryFieldValue(field *Field, value any) ([]byte, error) {
 		case string:
 			return parseDateString(v)
 		default:
-			return nil, errors.Errorf("EncodeBinaryFieldValue: unsupported value type %T for DATE", value)
+			return nil, fmt.Errorf("EncodeBinaryFieldValue: unsupported value type %T for DATE", value)
 		}
 
 	case MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_DATETIME:
@@ -604,7 +604,7 @@ func EncodeBinaryFieldValue(field *Field, value any) ([]byte, error) {
 		case string:
 			return parseDateTimeString(v)
 		default:
-			return nil, errors.Errorf("EncodeBinaryFieldValue: unsupported value type %T for DATETIME/TIMESTAMP", value)
+			return nil, fmt.Errorf("EncodeBinaryFieldValue: unsupported value type %T for DATETIME/TIMESTAMP", value)
 		}
 
 	case MYSQL_TYPE_TIME:
@@ -619,12 +619,12 @@ func EncodeBinaryFieldValue(field *Field, value any) ([]byte, error) {
 		case string:
 			return parseTimeString(v)
 		default:
-			return nil, errors.Errorf("EncodeBinaryFieldValue: unsupported value type %T for TIME", value)
+			return nil, fmt.Errorf("EncodeBinaryFieldValue: unsupported value type %T for TIME", value)
 		}
 
 	default:
 		// TIMESTAMP2 / DATETIME2 / TIME2 are binlog-internal, not on the wire.
-		return nil, errors.Errorf("EncodeBinaryFieldValue: unsupported field type %d", field.Type)
+		return nil, fmt.Errorf("EncodeBinaryFieldValue: unsupported field type %d", field.Type)
 	}
 }
 
@@ -680,7 +680,7 @@ func FormatBinaryValue(value any) ([]byte, error) {
 	case bool:
 		return toBinaryBool(v)
 	default:
-		return nil, errors.Errorf("invalid type %T", value)
+		return nil, fmt.Errorf("invalid type %T", value)
 	}
 }
 
@@ -701,7 +701,7 @@ func fieldType(value any) (typ uint8, err error) {
 	case nil:
 		typ = MYSQL_TYPE_NULL
 	default:
-		err = errors.Errorf("unsupport type %T for resultset", value)
+		err = fmt.Errorf("unsupport type %T for resultset", value)
 	}
 	return typ, err
 }
@@ -725,7 +725,7 @@ func formatField(field *Field, value any) error {
 	case nil:
 		field.Charset = 33
 	default:
-		return errors.Errorf("unsupport type %T for resultset", value)
+		return fmt.Errorf("unsupport type %T for resultset", value)
 	}
 	return nil
 }
@@ -747,20 +747,20 @@ func BuildSimpleTextResultset(names []string, values [][]any) (*Resultset, error
 
 	for i, vs := range values {
 		if len(vs) != len(r.Fields) {
-			return nil, errors.Errorf("row %d has %d column not equal %d", i, len(vs), len(r.Fields))
+			return nil, fmt.Errorf("row %d has %d column not equal %d", i, len(vs), len(r.Fields))
 		}
 
 		var row []byte
 		for j, value := range vs {
 			typ, err := fieldType(value)
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 			if r.Fields[j] == nil {
 				r.Fields[j] = &Field{Name: utils.StringToByteSlice(names[j]), Type: typ}
 				err = formatField(r.Fields[j], value)
 				if err != nil {
-					return nil, errors.Trace(err)
+					return nil, err
 				}
 			} else if typ != r.Fields[j].Type {
 				// we got another type in the same column. in general, we treat it as an error, except
@@ -771,10 +771,10 @@ func BuildSimpleTextResultset(names []string, values [][]any) (*Resultset, error
 					r.Fields[j].Type = typ
 					err = formatField(r.Fields[j], value)
 					if err != nil {
-						return nil, errors.Trace(err)
+						return nil, err
 					}
 				} else if !oldIsNull && !newIsNull { // different non-null types, that's an error.
-					return nil, errors.Errorf("row types aren't consistent")
+					return nil, errors.New("row types aren't consistent")
 				}
 			}
 			if typ == MYSQL_TYPE_NULL {
@@ -785,7 +785,7 @@ func BuildSimpleTextResultset(names []string, values [][]any) (*Resultset, error
 
 			b, err = FormatTextValue(value)
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 			row = append(row, PutLengthEncodedString(b)...)
 		}
@@ -812,7 +812,7 @@ func BuildSimpleBinaryResultset(names []string, values [][]any) (*Resultset, err
 
 	for i, vs := range values {
 		if len(vs) != len(r.Fields) {
-			return nil, errors.Errorf("row %d has %d column not equal %d", i, len(vs), len(r.Fields))
+			return nil, fmt.Errorf("row %d has %d column not equal %d", i, len(vs), len(r.Fields))
 		}
 
 		var row []byte
@@ -824,7 +824,7 @@ func BuildSimpleBinaryResultset(names []string, values [][]any) (*Resultset, err
 		for j, value := range vs {
 			typ, err := fieldType(value)
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 			if i == 0 {
 				field := &Field{Type: typ}
@@ -832,17 +832,17 @@ func BuildSimpleBinaryResultset(names []string, values [][]any) (*Resultset, err
 				field.Name = utils.StringToByteSlice(names[j])
 
 				if err = formatField(field, value); err != nil {
-					return nil, errors.Trace(err)
+					return nil, err
 				}
 			} else if typ != r.Fields[j].Type {
 				oldIsNull, newIsNull := r.Fields[j].Type == MYSQL_TYPE_NULL, typ == MYSQL_TYPE_NULL
 				if oldIsNull && !newIsNull {
 					r.Fields[j].Type = typ
 					if err = formatField(r.Fields[j], value); err != nil {
-						return nil, errors.Trace(err)
+						return nil, err
 					}
 				} else if !oldIsNull && !newIsNull {
-					return nil, errors.Errorf("row types aren't consistent")
+					return nil, errors.New("row types aren't consistent")
 				}
 			}
 			if value == nil {
@@ -852,7 +852,7 @@ func BuildSimpleBinaryResultset(names []string, values [][]any) (*Resultset, err
 
 			b, err = FormatBinaryValue(value)
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 
 			if r.Fields[j].Type == MYSQL_TYPE_VAR_STRING {

@@ -10,8 +10,6 @@ import (
 	"log/slog"
 	"os"
 
-	"github.com/pingcap/errors"
-
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
 )
@@ -68,7 +66,7 @@ func main() {
 
 	err := mysql.ValidateFlavor(*flavor)
 	if err != nil {
-		fmt.Printf("Flavor error: %v\n", errors.ErrorStack(err))
+		fmt.Printf("Flavor error: %v\n", err)
 		return
 	}
 
@@ -79,7 +77,7 @@ func main() {
 		// Backup will always use RawMode.
 		err := b.StartBackup(*backupPath, pos, 0)
 		if err != nil {
-			fmt.Printf("Start backup error: %v\n", errors.ErrorStack(err))
+			fmt.Printf("Start backup error: %v\n", err)
 			return
 		}
 	} else {
@@ -91,17 +89,17 @@ func main() {
 			gset, err := mysql.ParseGTIDSet(*flavor, *gtid)
 			if err != nil {
 				fmt.Printf("Failed to parse gtid %s with flavor %s, error: %v\n",
-					*gtid, *flavor, errors.ErrorStack(err))
+					*gtid, *flavor, err)
 			}
 			s, err = b.StartSyncGTID(gset)
 			if err != nil {
-				fmt.Printf("Start sync by GTID error: %v\n", errors.ErrorStack(err))
+				fmt.Printf("Start sync by GTID error: %v\n", err)
 				return
 			}
 		} else {
 			s, err = b.StartSync(pos)
 			if err != nil {
-				fmt.Printf("Start sync error: %v\n", errors.ErrorStack(err))
+				fmt.Printf("Start sync error: %v\n", err)
 				return
 			}
 		}
@@ -114,7 +112,7 @@ func main() {
 				for _, e := range events {
 					e.Dump(os.Stdout)
 				}
-				fmt.Printf("Get event error: %v\n", errors.ErrorStack(err))
+				fmt.Printf("Get event error: %v\n", err)
 				return
 			}
 

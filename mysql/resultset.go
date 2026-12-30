@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/go-mysql-org/go-mysql/utils"
-	"github.com/pingcap/errors"
 )
 
 type StreamingType int
@@ -92,11 +91,11 @@ func (r *Resultset) ColumnNumber() int {
 // [Result.Close] or [Resultset.Reset] if you need it after that.
 func (r *Resultset) GetValue(row, column int) (any, error) {
 	if row >= len(r.Values) || row < 0 {
-		return nil, errors.Errorf("invalid row index %d", row)
+		return nil, fmt.Errorf("invalid row index %d", row)
 	}
 
 	if column >= len(r.Fields) || column < 0 {
-		return nil, errors.Errorf("invalid column index %d", column)
+		return nil, fmt.Errorf("invalid column index %d", column)
 	}
 
 	return r.Values[row][column].Value(), nil
@@ -106,7 +105,7 @@ func (r *Resultset) NameIndex(name string) (int, error) {
 	if column, ok := r.FieldNames[name]; ok {
 		return column, nil
 	}
-	return 0, errors.Errorf("invalid field name %s", name)
+	return 0, fmt.Errorf("invalid field name %s", name)
 }
 
 // GetValueByName is [Resultset.GetValue] with the column given by name. A
@@ -114,7 +113,7 @@ func (r *Resultset) NameIndex(name string) (int, error) {
 func (r *Resultset) GetValueByName(row int, name string) (any, error) {
 	column, err := r.NameIndex(name)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 	return r.GetValue(row, column)
 }
@@ -174,7 +173,7 @@ func (r *Resultset) GetUint(row, column int) (uint64, error) {
 	case nil:
 		return 0, nil
 	default:
-		return 0, errors.Errorf("data type is %T", v)
+		return 0, fmt.Errorf("data type is %T", v)
 	}
 }
 
@@ -224,7 +223,7 @@ func (r *Resultset) GetInt(row, column int) (int64, error) {
 	case nil:
 		return 0, nil
 	default:
-		return 0, errors.Errorf("data type is %T", v)
+		return 0, fmt.Errorf("data type is %T", v)
 	}
 }
 
@@ -275,7 +274,7 @@ func (r *Resultset) GetFloat(row, column int) (float64, error) {
 	case nil:
 		return 0, nil
 	default:
-		return 0, errors.Errorf("data type is %T", v)
+		return 0, fmt.Errorf("data type is %T", v)
 	}
 }
 
@@ -317,7 +316,7 @@ func (r *Resultset) GetString(row, column int) (string, error) {
 	case nil:
 		return "", nil
 	default:
-		return "", errors.Errorf("data type is %T", v)
+		return "", fmt.Errorf("data type is %T", v)
 	}
 }
 

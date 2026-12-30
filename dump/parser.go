@@ -2,6 +2,7 @@ package dump
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -9,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/errors"
 )
 
 var ErrSkip = errors.New("handler error, but skipped")
@@ -43,7 +43,7 @@ func Parse(r io.Reader, h ParseHandler, parseBinlogPos bool) error {
 	for {
 		line, err := rb.ReadString('\n')
 		if err != nil && err != io.EOF {
-			return errors.Trace(err)
+			return err
 		} else if mysql.ErrorEqual(err, io.EOF) {
 			break
 		}
@@ -60,7 +60,7 @@ func Parse(r io.Reader, h ParseHandler, parseBinlogPos bool) error {
 				gtidStr := m[0][1]
 				if gtidStr != "" {
 					if err := h.GtidSet(gtidStr); err != nil {
-						return errors.Trace(err)
+						return err
 					}
 				}
 			}
@@ -68,11 +68,11 @@ func Parse(r io.Reader, h ParseHandler, parseBinlogPos bool) error {
 				name := m[0][3]
 				pos, err := strconv.ParseUint(m[0][5], 10, 64)
 				if err != nil {
-					return errors.Errorf("parse binlog %v err, invalid number", line)
+					return fmt.Errorf("parse binlog %v err, invalid number", line)
 				}
 
 				if err = h.BinLog(name, pos); err != nil && err != ErrSkip {
-					return errors.Trace(err)
+					return err
 				}
 
 				binlogParsed = true
@@ -88,11 +88,11 @@ func Parse(r io.Reader, h ParseHandler, parseBinlogPos bool) error {
 
 			values, err := parseValues(m[0][2])
 			if err != nil {
-				return errors.Errorf("parse values %v err", line)
+				return fmt.Errorf("parse values %v err", line)
 			}
 
 			if err = h.Data(db, table, values); err != nil && err != ErrSkip {
-				return errors.Trace(err)
+				return err
 			}
 		}
 	}

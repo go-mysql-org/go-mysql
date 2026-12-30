@@ -2,6 +2,7 @@ package dump
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/errors"
 )
 
 // Unlike mysqldump, Dumper is designed for parsing and syning data easily.
@@ -336,5 +336,5 @@ func (d *Dumper) DumpAndParse(h ParseHandler) error {
 
 	err = <-done
 
-	return errors.Trace(err)
+	return err
 }

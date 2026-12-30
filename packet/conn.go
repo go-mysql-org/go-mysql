@@ -8,7 +8,8 @@ import (
 	"crypto/sha1"
 	"crypto/x509"
 	"encoding/pem"
-	goErrors "errors"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"time"
@@ -17,7 +18,6 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/utils"
 	"github.com/klauspost/compress/zstd"
-	"github.com/pingcap/errors"
 )
 
 const (
@@ -35,9 +35,8 @@ const (
 
 // ErrPacketTooLarge reports a payload over the connection's MaxAllowedPacket.
 // It wraps mysql.ErrBadConn because the refused payload is not drained, leaving
-// the stream desynced. Not fmt.Errorf: mysql.ErrorEqual needs ErrBadConn
-// reachable through Cause, which only pingcap/errors provides.
-var ErrPacketTooLarge = errors.WithMessage(mysql.ErrBadConn, "packet payload exceeds max allowed packet")
+// the stream desynced.
+var ErrPacketTooLarge = fmt.Errorf("packet payload exceeds max allowed packet: %w", mysql.ErrBadConn)
 
 // Conn is the base class to handle MySQL protocol.
 type Conn struct {
@@ -165,7 +164,7 @@ func (c *Conn) Flush() error {
 		return nil
 	}
 	if err := c.bw.Flush(); err != nil {
-		return errors.Wrapf(mysql.ErrBadConn, "Flush failed. err %v", err)
+		return fmt.Errorf("Flush failed. err %v: %w", err, mysql.ErrBadConn)
 	}
 	return nil
 }
@@ -215,7 +214,7 @@ func (c *Conn) ReadPacketReuseMem(dst []byte) ([]byte, error) {
 	}
 
 	if err := c.ReadPacketTo(buf); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	readBytes := buf.Bytes()
@@ -252,13 +251,12 @@ func (c *Conn) newCompressedPacketReader() (io.Reader, error) {
 		}
 	}
 	if _, err := io.ReadFull(c.reader, c.compressedHeader[:7]); err != nil {
-		return nil, errors.Wrapf(mysql.ErrBadConn, "io.ReadFull(compressedHeader) failed. err %v", err)
+		return nil, fmt.Errorf("io.ReadFull(compressedHeader) failed. err %v: %w", err, mysql.ErrBadConn)
 	}
 
 	compressedSequence := c.compressedHeader[3]
 	if compressedSequence != c.CompressedSequence {
-		return nil, errors.Errorf("invalid compressed sequence %d != %d",
-			compressedSequence, c.CompressedSequence)
+		return nil, fmt.Errorf("invalid compressed sequence %d != %d", compressedSequence, c.CompressedSequence)
 	}
 	// Like the packet sequence, the compressed sequence is shared by both
 	// directions within a command: the next frame, read or written, uses the
@@ -325,24 +323,24 @@ func (c *Conn) copyN(dst io.Writer, n int64) (int64, error) {
 		// the sequence number and reset the compressed reader to continue reading
 		// the remaining bytes in the next compressed packet.
 		if c.Compression != mysql.MYSQL_COMPRESS_NONE &&
-			(goErrors.Is(err, io.ErrUnexpectedEOF) || goErrors.Is(err, io.EOF)) {
+			(errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) {
 			// we have read to EOF and read an incomplete uncompressed packet
 			// so reset the compressed reader to get the remaining unread
 			// uncompressed bytes from the next compressed packet.
 			if c.compressedReader, err = c.newCompressedPacketReader(); err != nil {
-				return written, errors.Trace(err)
+				return written, err
 			}
 		}
 
 		if err != nil {
-			return written, errors.Trace(err)
+			return written, err
 		}
 
 		// careful to only write from the buffer the number of bytes read
 		wr, err := dst.Write(buf[:rd])
 		written += int64(wr)
 		if err != nil {
-			return written, errors.Trace(err)
+			return written, err
 		}
 	}
 
@@ -381,7 +379,7 @@ func (c *Conn) ReadPacketTo(w io.Writer) error {
 		// packet and updating the Conn state with a new compressedReader.
 		b.Reset()
 		if _, err := c.copyN(b, 4); err != nil {
-			return errors.Wrapf(mysql.ErrBadConn, "io.ReadFull(header) failed. err %v", err)
+			return fmt.Errorf("io.ReadFull(header) failed. err %v: %w", err, mysql.ErrBadConn)
 		}
 		// copy was successful so copy the 4 bytes from the buffer to the header
 		copy(c.header[:4], b.Bytes()[:4])
@@ -393,14 +391,14 @@ func (c *Conn) ReadPacketTo(w io.Writer) error {
 			// A mismatched sequence leaves the stream desynced beyond recovery, so the
 			// connection is unusable: report it as bad, like the read failures above, so
 			// callers discard it instead of retrying on it.
-			return errors.Wrapf(mysql.ErrBadConn, "invalid sequence %d != %d", sequence, c.Sequence)
+			return fmt.Errorf("invalid sequence %d != %d: %w", sequence, c.Sequence, mysql.ErrBadConn)
 		}
 
 		c.Sequence++
 
 		payload += int64(length)
 		if c.MaxAllowedPacket > 0 && payload > int64(c.MaxAllowedPacket) {
-			return errors.Wrapf(ErrPacketTooLarge, "%d bytes declared, limit %d", payload, c.MaxAllowedPacket)
+			return fmt.Errorf("%d bytes declared, limit %d: %w", payload, c.MaxAllowedPacket, ErrPacketTooLarge)
 		}
 
 		remaining := length
@@ -433,9 +431,9 @@ func (c *Conn) ReadPacketTo(w io.Writer) error {
 // copyPayload copies the next n bytes of a packet's payload to w.
 func (c *Conn) copyPayload(w io.Writer, n int) error {
 	if copied, err := c.copyN(w, int64(n)); err != nil {
-		return errors.Wrapf(mysql.ErrBadConn, "io.CopyN failed. err %v, copied %v, expected %v", err, copied, n)
+		return fmt.Errorf("io.CopyN failed. err %v, copied %v, expected %v: %w", err, copied, n, mysql.ErrBadConn)
 	} else if copied != int64(n) {
-		return errors.Wrapf(mysql.ErrBadConn, "io.CopyN failed(n != int64(length)). %v bytes copied, while %v expected", copied, n)
+		return fmt.Errorf("io.CopyN failed(n != int64(length)). %v bytes copied, while %v expected: %w", copied, n, mysql.ErrBadConn)
 	}
 	return nil
 }
@@ -454,11 +452,9 @@ func (c *Conn) WritePacket(data []byte) error {
 		data[3] = c.Sequence
 
 		if n, err := c.writePacketData(data[:4+mysql.MaxPayloadLen]); err != nil {
-			return errors.Wrapf(mysql.ErrBadConn,
-				"Write(payload portion) failed. err %v", err)
+			return fmt.Errorf("Write(payload portion) failed. err %v: %w", err, mysql.ErrBadConn)
 		} else if n != (4 + mysql.MaxPayloadLen) {
-			return errors.Wrapf(mysql.ErrBadConn,
-				"Write(payload portion) failed. only %v bytes written, while %v expected", n, 4+mysql.MaxPayloadLen)
+			return fmt.Errorf("Write(payload portion) failed. only %v bytes written, while %v expected: %w", n, 4+mysql.MaxPayloadLen, mysql.ErrBadConn)
 		}
 		c.Sequence++
 		length -= mysql.MaxPayloadLen
@@ -473,15 +469,15 @@ func (c *Conn) WritePacket(data []byte) error {
 	switch c.Compression {
 	case mysql.MYSQL_COMPRESS_NONE:
 		if n, err := c.writeWithTimeout(data); err != nil {
-			return errors.Wrapf(mysql.ErrBadConn, "Write failed. err %v", err)
+			return fmt.Errorf("Write failed. err %v: %w", err, mysql.ErrBadConn)
 		} else if n != len(data) {
-			return errors.Wrapf(mysql.ErrBadConn, "Write failed. only %v bytes written, while %v expected", n, len(data))
+			return fmt.Errorf("Write failed. only %v bytes written, while %v expected: %w", n, len(data), mysql.ErrBadConn)
 		}
 	case mysql.MYSQL_COMPRESS_ZLIB, mysql.MYSQL_COMPRESS_ZSTD:
 		if n, err := c.writeCompressed(data); err != nil {
-			return errors.Wrapf(mysql.ErrBadConn, "Write failed. err %v", err)
+			return fmt.Errorf("Write failed. err %v: %w", err, mysql.ErrBadConn)
 		} else if n != len(data) {
-			return errors.Wrapf(mysql.ErrBadConn, "Write failed. only %v bytes written, while %v expected", n, len(data))
+			return fmt.Errorf("Write failed. only %v bytes written, while %v expected: %w", n, len(data), mysql.ErrBadConn)
 		}
 
 		if c.compressedReader != nil {
@@ -491,7 +487,7 @@ func (c *Conn) WritePacket(data []byte) error {
 			c.compressedReader = nil
 		}
 	default:
-		return errors.Wrapf(mysql.ErrBadConn, "Write failed. Unsuppored compression algorithm set")
+		return fmt.Errorf("Write failed. Unsuppored compression algorithm set: %w", mysql.ErrBadConn)
 	}
 
 	c.Sequence++
@@ -536,7 +532,7 @@ func (c *Conn) writePacketData(b []byte) (int, error) {
 	case mysql.MYSQL_COMPRESS_ZLIB, mysql.MYSQL_COMPRESS_ZSTD:
 		return c.writeCompressed(b)
 	default:
-		return 0, errors.Wrapf(mysql.ErrBadConn, "Write failed. Unsuppored compression algorithm set")
+		return 0, fmt.Errorf("Write failed. Unsuppored compression algorithm set: %w", mysql.ErrBadConn)
 	}
 }
 
@@ -595,7 +591,7 @@ func (c *Conn) writeCompressedPacket(data []byte) (err error) {
 		case mysql.MYSQL_COMPRESS_ZSTD:
 			w, err = zstd.NewWriter(payload)
 		default:
-			return errors.Wrapf(mysql.ErrBadConn, "Write failed. Unsuppored compression algorithm set")
+			return fmt.Errorf("Write failed. Unsuppored compression algorithm set: %w", mysql.ErrBadConn)
 		}
 		if err != nil {
 			return err
@@ -661,7 +657,10 @@ func (c *Conn) WriteClearAuthPacket(password string) error {
 	copy(data[4:], password)
 	data[4+pktLen-1] = 0x00
 
-	return errors.Wrap(c.WritePacket(data), "WritePacket failed")
+	if err := c.WritePacket(data); err != nil {
+		return fmt.Errorf("WritePacket failed: %w", err)
+	}
+	return nil
 }
 
 // WritePublicKeyAuthPacket Caching sha2 authentication. Public key request and send encrypted password
@@ -671,18 +670,18 @@ func (c *Conn) WritePublicKeyAuthPacket(password string, cipher []byte) error {
 	data := make([]byte, 4+1)
 	data[4] = 2 // cachingSha2PasswordRequestPublicKey
 	if err := c.WritePacket(data); err != nil {
-		return errors.Wrap(err, "WritePacket(single byte) failed")
+		return fmt.Errorf("WritePacket(single byte) failed: %w", err)
 	}
 
 	data, err := c.ReadPacket()
 	if err != nil {
-		return errors.Wrap(err, "ReadPacket failed")
+		return fmt.Errorf("ReadPacket failed: %w", err)
 	}
 
 	block, _ := pem.Decode(data[1:])
 	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
 	if err != nil {
-		return errors.Wrap(err, "x509.ParsePKIXPublicKey failed")
+		return fmt.Errorf("x509.ParsePKIXPublicKey failed: %w", err)
 	}
 
 	plain := make([]byte, len(password)+1)
@@ -695,15 +694,21 @@ func (c *Conn) WritePublicKeyAuthPacket(password string, cipher []byte) error {
 	enc, _ := rsa.EncryptOAEP(sha1v, rand.Reader, pub.(*rsa.PublicKey), plain, nil)
 	data = make([]byte, 4+len(enc))
 	copy(data[4:], enc)
-	return errors.Wrap(c.WritePacket(data), "WritePacket failed")
+	if err := c.WritePacket(data); err != nil {
+		return fmt.Errorf("WritePacket failed: %w", err)
+	}
+	return nil
 }
 
 func (c *Conn) WriteEncryptedPassword(password string, seed []byte, pub *rsa.PublicKey) error {
 	enc, err := mysql.EncryptPassword(password, seed, pub)
 	if err != nil {
-		return errors.Wrap(err, "EncryptPassword failed")
+		return fmt.Errorf("EncryptPassword failed: %w", err)
 	}
-	return errors.Wrap(c.WriteAuthSwitchPacket(enc, false), "WriteAuthSwitchPacket failed")
+	if err := c.WriteAuthSwitchPacket(enc, false); err != nil {
+		return fmt.Errorf("WriteAuthSwitchPacket failed: %w", err)
+	}
+	return nil
 }
 
 // WriteAuthSwitchPacket see https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_connection_phase_packets_protocol_auth_switch_response.html
@@ -720,7 +725,10 @@ func (c *Conn) WriteAuthSwitchPacket(authData []byte, addNUL bool) error {
 		data[pktLen-1] = 0x00
 	}
 
-	return errors.Wrap(c.WritePacket(data), "WritePacket failed")
+	if err := c.WritePacket(data); err != nil {
+		return fmt.Errorf("WritePacket failed: %w", err)
+	}
+	return nil
 }
 
 func (c *Conn) ResetSequence() {
@@ -733,7 +741,10 @@ func (c *Conn) ResetSequence() {
 func (c *Conn) Close() error {
 	c.Sequence = 0
 	if c.Conn != nil {
-		return errors.Wrap(c.Conn.Close(), "Conn.Close failed")
+		if err := c.Conn.Close(); err != nil {
+			return fmt.Errorf("Conn.Close failed: %w", err)
+		}
+		return nil
 	}
 	return nil
 }

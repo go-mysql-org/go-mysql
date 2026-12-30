@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/pingcap/errors"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -418,18 +418,18 @@ func (b *BinlogSyncer) registerSlave() error {
 	var err error
 	b.c, err = b.newConnection(b.ctx)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	if b.cfg.Option != nil {
 		if err = b.cfg.Option(b.c); err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	}
 
 	if len(b.cfg.Charset) != 0 {
 		if err = b.c.SetCharset(b.cfg.Charset); err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	}
 
@@ -444,8 +444,9 @@ func (b *BinlogSyncer) registerSlave() error {
 	// error means the connection is broken, so the registration fails.
 	b.connServerIdentity, b.connServerTime, err = readServerInfo(b.c)
 	if err != nil {
-		if _, ok := errors.Cause(err).(*mysql.MyError); !ok {
-			return errors.Trace(err)
+		var myErr *mysql.MyError
+		if !errors.As(err, &myErr) {
+			return err
 		}
 		b.cfg.Logger.Warn("failed to read server identity and time, Close will not kill this connection",
 			slog.Int64("id", int64(b.c.GetConnectionID())), slog.String("error", err.Error()))
@@ -455,7 +456,7 @@ func (b *BinlogSyncer) registerSlave() error {
 	// before mysql 5.6, this will not work, don't matter.:-)
 	r, err := b.c.Execute("SHOW GLOBAL VARIABLES LIKE 'BINLOG_CHECKSUM'")
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	s, _ := r.GetString(0, 1)
 	if s != "" {
@@ -468,7 +469,7 @@ func (b *BinlogSyncer) registerSlave() error {
 		// That preference is specified below.
 
 		if _, err = b.c.Execute(`SET @master_binlog_checksum='NONE', @source_binlog_checksum='NONE'`); err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	}
 
@@ -477,7 +478,7 @@ func (b *BinlogSyncer) registerSlave() error {
 		// Tell the server that we understand GTIDs by setting our slave capability
 		// to MARIA_SLAVE_CAPABILITY_GTID = 4 (MariaDB >= 10.0.1).
 		if _, err := b.c.Execute("SET @mariadb_slave_capability=4"); err != nil {
-			return errors.Errorf("failed to set @mariadb_slave_capability=4: %v", err)
+			return fmt.Errorf("failed to set @mariadb_slave_capability=4: %v", err)
 		}
 	}
 
@@ -488,7 +489,7 @@ func (b *BinlogSyncer) registerSlave() error {
 			b.cfg.Logger.Error(
 				fmt.Sprintf("failed to set @master_heartbeat_period=%d, @source_heartbeat_period=%d",
 					b.cfg.HeartbeatPeriod, b.cfg.HeartbeatPeriod), slog.Any("error", err))
-			return errors.Trace(err)
+			return err
 		}
 	}
 
@@ -500,22 +501,22 @@ func (b *BinlogSyncer) registerSlave() error {
 		u, err := uuid.NewUUID()
 		if err != nil {
 			b.cfg.Logger.Error("failed to get new uuid", slog.Any("error", err))
-			return errors.Trace(err)
+			return err
 		}
 		b.replicaUUID = u.String()
 	}
 	serverUUID := b.replicaUUID
 	if _, err = b.c.Execute(fmt.Sprintf("SET @slave_uuid = '%s', @replica_uuid = '%s'", serverUUID, serverUUID)); err != nil {
 		b.cfg.Logger.Error(fmt.Sprintf("failed to set @slave_uuid = '%s', @replica_uuid = '%s'", serverUUID, serverUUID), slog.Any("error", err))
-		return errors.Trace(err)
+		return err
 	}
 
 	if err = b.writeRegisterSlaveCommand(); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	if _, err = b.c.ReadOKPacket(); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return nil
@@ -531,7 +532,7 @@ func (b *BinlogSyncer) enableSemiSync() error {
 	// 8.4.0 removed the alias, so accept either spelling.
 	r, err := b.c.Execute("SHOW VARIABLES WHERE Variable_name IN ('rpl_semi_sync_master_enabled', 'rpl_semi_sync_source_enabled')")
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	s, _ := r.GetString(0, 1)
 	if s != "ON" {
@@ -545,7 +546,7 @@ func (b *BinlogSyncer) enableSemiSync() error {
 	// is harmless on either server version.
 	_, err = b.c.Execute(`SET @rpl_semi_sync_slave = 1, @rpl_semi_sync_replica = 1;`)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return nil
@@ -553,15 +554,15 @@ func (b *BinlogSyncer) enableSemiSync() error {
 
 func (b *BinlogSyncer) prepare() error {
 	if b.isClosed() {
-		return errors.Trace(ErrSyncClosed)
+		return ErrSyncClosed
 	}
 
 	if err := b.registerSlave(); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	if err := b.enableSemiSync(); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	b.cfg.Logger.Info("Connected to server", slog.String("flavor", b.cfg.Flavor), slog.String("version", b.c.GetServerVersion()))
@@ -606,11 +607,11 @@ func (b *BinlogSyncer) StartSync(pos mysql.Position) (*BinlogStreamer, error) {
 	defer b.m.Unlock()
 
 	if b.running {
-		return nil, errors.Trace(errSyncRunning)
+		return nil, errSyncRunning
 	}
 
 	if err := b.prepareSyncPos(pos); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	b.checkFlavor()
@@ -627,11 +628,11 @@ func (b *BinlogSyncer) StartSyncGTID(gset mysql.GTIDSet) (*BinlogStreamer, error
 	defer b.m.Unlock()
 
 	if b.running {
-		return nil, errors.Trace(errSyncRunning)
+		return nil, errSyncRunning
 	}
 
 	if err := b.prepare(); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	// Set these only now: if the start is rejected, a stream may still use them.
@@ -747,14 +748,14 @@ func (b *BinlogSyncer) writeBinlogDumpMariadbGTIDCommand(gset mysql.GTIDSet) err
 	query := fmt.Sprintf("SET @slave_connect_state='%s'", startPos)
 
 	if _, err := b.c.Execute(query); err != nil {
-		return errors.Errorf("failed to set @slave_connect_state='%s': %v", startPos, err)
+		return fmt.Errorf("failed to set @slave_connect_state='%s': %v", startPos, err)
 	}
 
 	// Real slaves set this upon connecting if their gtid_strict_mode option was
 	// enabled. We always use gtid_strict_mode because we need it to make our
 	// internal GTID comparisons safe.
 	if _, err := b.c.Execute("SET @slave_gtid_strict_mode=1"); err != nil {
-		return errors.Errorf("failed to set @slave_gtid_strict_mode=1: %v", err)
+		return fmt.Errorf("failed to set @slave_gtid_strict_mode=1: %v", err)
 	}
 
 	// Since we use @slave_connect_state, the file and position here are ignored.
@@ -832,7 +833,7 @@ func (b *BinlogSyncer) replySemiSyncACK(p mysql.Position) error {
 
 	err := b.c.WritePacket(data)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return nil
@@ -844,7 +845,7 @@ func (b *BinlogSyncer) retrySync() error {
 
 	// Close may have canceled the syncer while we waited for the lock.
 	if b.isClosed() {
-		return errors.Trace(ErrSyncClosed)
+		return ErrSyncClosed
 	}
 
 	b.parser.Reset()
@@ -858,12 +859,12 @@ func (b *BinlogSyncer) retrySync() error {
 		b.cfg.Logger.Info("begin to re-sync", extra...)
 
 		if err := b.prepareSyncGTID(b.prevGset); err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	} else {
 		b.cfg.Logger.Info("begin to re-sync", slog.String("file", b.nextPos.Name), slog.Uint64("position", uint64(b.nextPos.Pos)))
 		if err := b.prepareSyncPos(b.nextPos); err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	}
 
@@ -877,11 +878,11 @@ func (b *BinlogSyncer) prepareSyncPos(pos mysql.Position) error {
 	}
 
 	if err := b.prepare(); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	if err := b.writeBinlogDumpCommand(pos); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return nil
@@ -895,7 +896,7 @@ func (b *BinlogSyncer) prepareSyncGTID(gset mysql.GTIDSet) error {
 	b.currGset = nil
 
 	if err = b.prepare(); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	switch b.cfg.Flavor {
@@ -979,7 +980,7 @@ func (b *BinlogSyncer) onStream(s *BinlogStreamer) {
 				case <-time.After(time.Second):
 					b.retryCount++
 					if err = b.retrySync(); err != nil {
-						if errors.Cause(err) == ErrSyncClosed {
+						if errors.Is(err, ErrSyncClosed) {
 							s.close()
 							return
 						}
@@ -1061,7 +1062,7 @@ func (b *BinlogSyncer) parseEvent(data []byte) (event *BinlogEvent, needACK bool
 	// Parse the event using the BinlogParser
 	event, err = b.parser.Parse(data)
 	if err != nil {
-		return nil, false, errors.Trace(err)
+		return nil, false, err
 	}
 
 	return event, needACK, nil
@@ -1103,13 +1104,13 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 		}
 		u, err := uuid.FromBytes(event.SID)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 		b.currGset.(*mysql.MysqlGTIDSet).AddGTID(u, event.GNO)
 		if b.prevMySQLGTIDEvent != nil {
 			u, err = uuid.FromBytes(b.prevMySQLGTIDEvent.SID)
 			if err != nil {
-				return errors.Trace(err)
+				return err
 			}
 			// The previous event may be a tagged GTID even though this one is not.
 			b.prevGset.(*mysql.MysqlGTIDSet).AddGTIDWithTag(u, b.prevMySQLGTIDEvent.Tag, b.prevMySQLGTIDEvent.GNO)
@@ -1124,13 +1125,13 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 		}
 		u, err := uuid.FromBytes(event.SID)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 		b.currGset.(*mysql.MysqlGTIDSet).AddGTIDWithTag(u, event.Tag, event.GNO)
 		if b.prevMySQLGTIDEvent != nil {
 			u, err = uuid.FromBytes(b.prevMySQLGTIDEvent.SID)
 			if err != nil {
-				return errors.Trace(err)
+				return err
 			}
 			b.prevGset.(*mysql.MysqlGTIDSet).AddGTIDWithTag(u, b.prevMySQLGTIDEvent.Tag, b.prevMySQLGTIDEvent.GNO)
 		}
@@ -1145,7 +1146,7 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 		prev := b.currGset.Clone()
 		err := b.currGset.(*mysql.MariadbGTIDSet).AddSet(&event.GTID)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 		// Right after reconnect we may see the same GTID as before; update prevGset if currGset changed
 		if !b.currGset.Equal(prev) {
@@ -1187,7 +1188,7 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 	if b.cfg.SynchronousEventHandler != nil {
 		err := b.cfg.SynchronousEventHandler.HandleEvent(e)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	} else if err := s.addEvent(e, b.ctx.Done(), nil); err != nil {
 		return err
@@ -1196,7 +1197,7 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 	if needACK {
 		err := b.replySemiSyncACK(b.nextPos)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	}
 
@@ -1257,7 +1258,7 @@ func (b *BinlogSyncer) killConnection(conn *client.Conn, id uint32) {
 		b.cfg.Logger.Error("kill connection", slog.Any("error", err), slog.Int64("id", int64(id)))
 		// Unknown thread id
 		if code := mysql.ErrorCode(err.Error()); code != mysql.ER_NO_SUCH_THREAD {
-			b.cfg.Logger.Error(errors.Trace(err).Error())
+			b.cfg.Logger.Error(err.Error())
 		}
 		return
 	}
@@ -1303,15 +1304,15 @@ func (b *BinlogSyncer) checkSameServer(conn *client.Conn) (string, error) {
 	// make started too early.
 	r, err := conn.Execute("SHOW GLOBAL STATUS LIKE 'Uptime'")
 	if err != nil {
-		return "", errors.Trace(err)
+		return "", err
 	}
 	uptime, err := r.GetInt(0, 1)
 	if err != nil {
-		return "", errors.Trace(err)
+		return "", err
 	}
 	identity, now, err := readServerInfo(conn)
 	if err != nil {
-		return "", errors.Trace(err)
+		return "", err
 	}
 	if identity != b.lastServerIdentity {
 		return fmt.Sprintf("the last connection was on %q, this one is on %q", b.lastServerIdentity, identity), nil
@@ -1332,7 +1333,7 @@ func (b *BinlogSyncer) checkSameServer(conn *client.Conn) (string, error) {
 func readServerInfo(conn *client.Conn) (string, int64, error) {
 	r, err := conn.Execute("SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname')")
 	if err != nil {
-		return "", 0, errors.Trace(err)
+		return "", 0, err
 	}
 	var identity strings.Builder
 	for i := range r.RowNumber() {
@@ -1342,7 +1343,7 @@ func readServerInfo(conn *client.Conn) (string, int64, error) {
 	}
 	r, err = conn.Execute("SELECT UNIX_TIMESTAMP()")
 	if err != nil {
-		return "", 0, errors.Trace(err)
+		return "", 0, err
 	}
 	now, err := r.GetInt(0, 0)
 	if err != nil || now == 0 {

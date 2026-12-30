@@ -1,8 +1,9 @@
 package server
 
 import (
+	"fmt"
+
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/errors"
 )
 
 type AuthenticationProvider interface {
@@ -41,7 +42,7 @@ func (d *DefaultAuthenticationProvider) Authenticate(c *Conn, authPluginName str
 		return c.compareSha256PasswordAuthData(clientAuthData, c.credential)
 
 	default:
-		return errors.Errorf("unknown authentication plugin name '%s'", authPluginName)
+		return fmt.Errorf("unknown authentication plugin name '%s'", authPluginName)
 	}
 }
 

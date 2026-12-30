@@ -2,10 +2,9 @@ package replication
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
-
-	"github.com/pingcap/errors"
 )
 
 var (

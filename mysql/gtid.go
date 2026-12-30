@@ -1,7 +1,7 @@
 package mysql
 
 import (
-	"github.com/pingcap/errors"
+	"fmt"
 )
 
 type GTIDSet interface {
@@ -29,7 +29,7 @@ func ParseGTIDSet(flavor string, s string) (GTIDSet, error) {
 	case MariaDBFlavor:
 		return ParseMariadbGTIDSet(s)
 	default:
-		return nil, errors.Errorf("invalid flavor %s", flavor)
+		return nil, fmt.Errorf("invalid flavor %s", flavor)
 	}
 }
 

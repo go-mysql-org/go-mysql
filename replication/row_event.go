@@ -3,6 +3,7 @@ package replication
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math/bits"
@@ -11,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pingcap/errors"
 	"github.com/shopspring/decimal"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -152,7 +152,7 @@ func (e *TableMapEvent) Decode(data []byte) error {
 	}
 
 	if err = e.decodeMeta(metaData); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	pos += n
@@ -320,7 +320,7 @@ func (e *TableMapEvent) decodeMeta(data []byte) error {
 			mysql.MYSQL_TYPE_TINY_BLOB,
 			mysql.MYSQL_TYPE_MEDIUM_BLOB,
 			mysql.MYSQL_TYPE_LONG_BLOB:
-			return errors.Errorf("unsupport type in binlog %d", t)
+			return fmt.Errorf("unsupport type in binlog %d", t)
 		default:
 			e.ColumnMeta[i] = 0
 		}
@@ -434,7 +434,7 @@ func (e *TableMapEvent) decodeDefaultCharset(v []byte) (ret []uint64, err error)
 		return ret, err
 	}
 	if len(ret)%2 != 1 {
-		return nil, errors.Errorf("expect odd item in DefaultCharset but got %d", len(ret))
+		return nil, fmt.Errorf("expect odd item in DefaultCharset but got %d", len(ret))
 	}
 	return ret, err
 }
@@ -453,7 +453,7 @@ func (e *TableMapEvent) decodeColumnNames(v []byte) error {
 	}
 
 	if len(e.ColumnName) != int(e.ColumnCount) {
-		return errors.Errorf("expect %d column names but got %d", e.ColumnCount, len(e.ColumnName))
+		return fmt.Errorf("expect %d column names but got %d", e.ColumnCount, len(e.ColumnName))
 	}
 	return nil
 }
@@ -1168,7 +1168,7 @@ func (e *RowsEvent) DecodeHeader(data []byte) (int, error) {
 		dataLen := int(binary.LittleEndian.Uint16(data[pos:]))
 		pos += 2
 		if dataLen < 2 {
-			return 0, errors.Errorf("RowsEvent: invalid extra data length %d", dataLen)
+			return 0, fmt.Errorf("RowsEvent: invalid extra data length %d", dataLen)
 		}
 		if len(data) < pos+dataLen-2 {
 			return 0, errRowsEventTruncated("extra data")
@@ -1209,9 +1209,9 @@ func (e *RowsEvent) DecodeHeader(data []byte) (int, error) {
 	e.Table, ok = e.tables[e.TableID]
 	if !ok {
 		if len(e.tables) > 0 {
-			return 0, errors.Errorf("invalid table id %d, no corresponding table map event", e.TableID)
+			return 0, fmt.Errorf("invalid table id %d, no corresponding table map event", e.TableID)
 		}
-		return 0, errors.Annotatef(errMissingTableMapEvent, "table id %d", e.TableID)
+		return 0, fmt.Errorf("table id %d: %w", e.TableID, errMissingTableMapEvent)
 	}
 	return pos, nil
 }
@@ -1228,7 +1228,7 @@ func (e *RowsEvent) decodeExtraData(data []byte) error {
 		}
 		ndbLength := int(data[1])
 		if ndbLength < 2 {
-			return errors.Errorf("RowsEvent: invalid NDB extra row info length %d", ndbLength)
+			return fmt.Errorf("RowsEvent: invalid NDB extra row info length %d", ndbLength)
 		}
 		if len(data) < 1+ndbLength {
 			return errRowsEventTruncated("NDB extra row info")
@@ -1296,13 +1296,12 @@ func (e *RowsEvent) DecodeData(pos int, data []byte) (err2 error) {
 	for pos < len(data) {
 		n, err := e.decodeRow(data[pos:], rowImageType)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 		// One image can take no bytes (an after image with no columns), but a
 		// whole row cannot, or the loop would never advance.
 		if n == 0 {
-			return errors.Errorf("rows event has data after a row that takes no bytes (%s, column count %d, row offset %d, data length %d)",
-				e.eventType, e.ColumnCount, pos, len(data))
+			return fmt.Errorf("rows event has data after a row that takes no bytes (%s, column count %d, row offset %d, data length %d)", e.eventType, e.ColumnCount, pos, len(data))
 		}
 		pos += n
 	}
@@ -1330,14 +1329,13 @@ func (e *RowsEvent) decodeRow(data []byte, rowImageType EnumRowImageType) (int, 
 func (e *RowsEvent) decodePanicError(r any, pos, dataLen int) error {
 	cause, ok := r.(error)
 	if !ok {
-		cause = errors.Errorf("%v", r)
+		cause = fmt.Errorf("%v", r)
 	}
 	table := "<nil>"
 	if e.Table != nil {
 		table = fmt.Sprintf("%q.%q", e.Table.Schema, e.Table.Table)
 	}
-	return errors.Annotatef(cause, "parse rows event panic (%s, table %s, table id %d, column count %d, row images decoded %d, row offset %d, data length %d)",
-		e.eventType, table, e.TableID, e.ColumnCount, len(e.Rows), pos, dataLen)
+	return fmt.Errorf("parse rows event panic (%s, table %s, table id %d, column count %d, row images decoded %d, row offset %d, data length %d): %w", e.eventType, table, e.TableID, e.ColumnCount, len(e.Rows), pos, dataLen, cause)
 }
 
 func (e *RowsEvent) Decode(data []byte) error {

@@ -2,14 +2,13 @@ package server
 
 import (
 	"encoding/binary"
-	stderrors "errors"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/stmt"
-	"github.com/pingcap/errors"
 )
 
 var (
@@ -108,7 +107,7 @@ func (c *Conn) writePrepare(s *Stmt) error {
 			}
 
 			if err := c.WritePacket(data); err != nil {
-				return errors.Trace(err)
+				return err
 			}
 		}
 
@@ -131,7 +130,7 @@ func (c *Conn) writePrepare(s *Stmt) error {
 			}
 
 			if err := c.WritePacket(data); err != nil {
-				return errors.Trace(err)
+				return err
 			}
 		}
 
@@ -219,7 +218,7 @@ func (c *Conn) handleStmtExecute(data []byte) (any, error) {
 		}
 
 		if err := c.bindStmtArgs(s, nullBitmaps, s.paramTypes, data[pos:]); err != nil {
-			return nil, errors.Trace(err)
+			return nil, err
 		}
 	}
 
@@ -231,7 +230,7 @@ func (c *Conn) handleStmtExecute(data []byte) (any, error) {
 	var r *mysql.Result
 	var err error
 	if r, err = c.h.HandleStmtExecute(s.Context, s.Query, s.Args); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	// Streaming results, and all results when cursors are disabled, go inline.
@@ -545,7 +544,7 @@ func (c *Conn) ResetStmts() error {
 		c.resetCursor(st)
 		delete(c.stmts, id)
 	}
-	return stderrors.Join(errs...)
+	return errors.Join(errs...)
 }
 
 // isLongDataType reports whether MySQL accepts COM_STMT_SEND_LONG_DATA for a

@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/packet"
-	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 )
 
@@ -44,21 +44,19 @@ func authPluginAllowed(pluginName string) bool {
 func (c *Conn) readInitialHandshake() error {
 	data, err := c.ReadPacket()
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	if data[0] == mysql.ERR_HEADER {
-		return errors.Annotate(c.handleErrorPacket(data), "read initial handshake error")
+		return fmt.Errorf("read initial handshake error: %w", c.handleErrorPacket(data))
 	}
 
 	if data[0] != mysql.ClassicProtocolVersion {
 		if data[0] == mysql.XProtocolVersion {
-			return errors.Errorf(
-				"invalid protocol version %d, expected 10. "+
-					"This might be X Protocol, make sure to connect to the right port",
-				data[0])
+			return fmt.Errorf("invalid protocol version %d, expected 10. "+
+				"This might be X Protocol, make sure to connect to the right port", data[0])
 		}
-		return errors.Errorf("invalid protocol version %d, expected 10", data[0])
+		return fmt.Errorf("invalid protocol version %d, expected 10", data[0])
 	}
 	pos := 1
 
@@ -77,7 +75,7 @@ func (c *Conn) readInitialHandshake() error {
 	pos += 8
 
 	if data[pos] != 0 { // 	0x00 byte, terminating the first part of a scramble
-		return errors.Errorf("expect 0x00 after scramble, got %q", rune(data[pos]))
+		return fmt.Errorf("expect 0x00 after scramble, got %q", rune(data[pos]))
 	}
 	pos++
 
@@ -107,7 +105,7 @@ func (c *Conn) readInitialHandshake() error {
 		// length of the combined auth_plugin_data (scramble), if auth_plugin_data_len is > 0
 		authPluginDataLen := data[pos]
 		if (c.capability&mysql.CLIENT_PLUGIN_AUTH == 0) && (authPluginDataLen > 0) {
-			return errors.Errorf("invalid auth plugin data filler %d", authPluginDataLen)
+			return fmt.Errorf("invalid auth plugin data filler %d", authPluginDataLen)
 		}
 		pos++
 
@@ -136,7 +134,7 @@ func (c *Conn) readInitialHandshake() error {
 			pos += len(c.authPluginName)
 
 			if data[pos] != 0 {
-				return errors.Errorf("expect 0x00 after authPluginName, got %q", rune(data[pos]))
+				return fmt.Errorf("expect 0x00 after authPluginName, got %q", rune(data[pos]))
 			}
 			// pos++ // ineffectual
 		}

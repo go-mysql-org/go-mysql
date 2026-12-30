@@ -13,7 +13,6 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/canal"
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/errors"
 )
 
 var (
@@ -46,7 +45,7 @@ func main() {
 
 	err := mysql.ValidateFlavor(*flavor)
 	if err != nil {
-		fmt.Printf("Flavor error: %v\n", errors.ErrorStack(err))
+		fmt.Printf("Flavor error: %v\n", err)
 		os.Exit(1)
 	}
 

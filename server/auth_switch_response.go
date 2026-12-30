@@ -6,12 +6,12 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/tls"
+	"errors"
 	"fmt"
 
 	"github.com/pingcap/tidb/pkg/parser/auth"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/errors"
 )
 
 func (c *Conn) handleAuthSwitchResponse() error {

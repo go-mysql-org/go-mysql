@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"math/rand"
@@ -10,7 +12,6 @@ import (
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/utils"
-	"github.com/pingcap/errors"
 )
 
 /*
@@ -151,7 +152,7 @@ func NewPoolWithOptions(
 		cancel()
 		if err != nil {
 			pool.Close()
-			return nil, errors.Errorf("checkConnection: %s", err)
+			return nil, fmt.Errorf("checkConnection: %s", err)
 		}
 	}
 
@@ -220,7 +221,7 @@ func (pool *Pool) GetStats(stats *ConnectionStats) {
 func (pool *Pool) GetConn(ctx context.Context) (*Conn, error) {
 	for {
 		if pool.ctx.Err() != nil {
-			return nil, errors.Errorf("failed get conn, pool closed")
+			return nil, errors.New("failed get conn, pool closed")
 		}
 		connection, err := pool.getConnection(ctx)
 		if err != nil {
@@ -292,7 +293,7 @@ func (pool *Pool) getConnection(ctx context.Context) (Connection, error) {
 		return Connection{}, ctx.Err()
 
 	case <-pool.ctx.Done():
-		return Connection{}, errors.Errorf("failed get conn, pool closed")
+		return Connection{}, errors.New("failed get conn, pool closed")
 	}
 }
 
@@ -375,7 +376,7 @@ func (pool *Pool) createNewConnection() (Connection, error) {
 
 	connection.conn, err = pool.connect()
 	if err != nil {
-		return Connection{}, errors.Errorf(`could not connect to mysql: %s`, err)
+		return Connection{}, fmt.Errorf(`could not connect to mysql: %s`, err)
 	}
 	connection.lastUseAt = pool.nowTs()
 

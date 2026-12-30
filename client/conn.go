@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -137,7 +137,7 @@ func ConnectWithDialer(ctx context.Context, network, addr, user, password, dbNam
 	var err error
 	conn, err := dialer(ctx, network, addr)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	c.user = user
@@ -166,7 +166,7 @@ func ConnectWithDialer(ctx context.Context, network, addr, user, password, dbNam
 
 	if err = c.handshake(); err != nil {
 		// in the event of an error c.handshake() will close the connection
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	if c.ccaps&mysql.CLIENT_COMPRESS > 0 {
@@ -181,13 +181,13 @@ func ConnectWithDialer(ctx context.Context, network, addr, user, password, dbNam
 		collation, err := charset.GetCollationByName(c.collation)
 		if err != nil {
 			c.Close()
-			return nil, errors.Trace(fmt.Errorf("invalid collation name %s", c.collation))
+			return nil, fmt.Errorf("invalid collation name %s", c.collation)
 		}
 
 		if collation.ID > 255 {
 			if _, err := c.exec(fmt.Sprintf("SET NAMES %s COLLATE %s", c.charset, c.collation)); err != nil {
 				c.Close()
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 		}
 	}
@@ -199,18 +199,18 @@ func (c *Conn) handshake() error {
 	var err error
 	if err = c.readInitialHandshake(); err != nil {
 		c.Close()
-		return errors.Trace(fmt.Errorf("readInitialHandshake: %w", err))
+		return fmt.Errorf("readInitialHandshake: %w", err)
 	}
 
 	if err := c.writeAuthHandshake(); err != nil {
 		c.Close()
 
-		return errors.Trace(fmt.Errorf("writeAuthHandshake: %w", err))
+		return fmt.Errorf("writeAuthHandshake: %w", err)
 	}
 
 	if err := c.handleAuthResult(); err != nil {
 		c.Close()
-		return errors.Trace(fmt.Errorf("handleAuthResult: %w", err))
+		return fmt.Errorf("handleAuthResult: %w", err)
 	}
 
 	return nil
@@ -231,11 +231,11 @@ func (c *Conn) Quit() error {
 
 func (c *Conn) Ping() error {
 	if err := c.writeCommand(mysql.COM_PING); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	if _, err := c.readOK(); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return nil
@@ -282,13 +282,13 @@ func (c *Conn) UseDB(dbName string) error {
 
 func (c *Conn) UseDBWithResult(dbName string) (*mysql.Result, error) {
 	if err := c.writeCommandStr(mysql.COM_INIT_DB, dbName); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	var r *mysql.Result
 	var err error
 	if r, err = c.readOK(); err != nil {
-		return r, errors.Trace(err)
+		return r, err
 	}
 
 	c.db = dbName
@@ -312,13 +312,13 @@ func (c *Conn) ChangeUser(user, password, dbName string) (err error) {
 	}()
 	auth, addNull, err := c.genAuthResponse(c.salt)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	if addNull {
 		auth = append(auth, 0x00)
 	}
 	if len(auth) > 255 {
-		return errors.Errorf("auth response of %d bytes does not fit COM_CHANGE_USER", len(auth))
+		return fmt.Errorf("auth response of %d bytes does not fit COM_CHANGE_USER", len(auth))
 	}
 
 	collationName := c.collation
@@ -327,7 +327,7 @@ func (c *Conn) ChangeUser(user, password, dbName string) (err error) {
 	}
 	collation, err := charset.GetCollationByName(collationName)
 	if err != nil {
-		return errors.Errorf("invalid collation name %s", collationName)
+		return fmt.Errorf("invalid collation name %s", collationName)
 	}
 
 	// https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_change_user.html
@@ -350,10 +350,10 @@ func (c *Conn) ChangeUser(user, password, dbName string) (err error) {
 	}
 
 	if err := c.writeCommandBuf(mysql.COM_CHANGE_USER, data); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	if err := c.handleAuthResult(); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	c.db = dbName
 	// The server resets the session to the collation sent above, so the cached
@@ -385,7 +385,7 @@ func (c *Conn) Execute(command string, args ...any) (*mysql.Result, error) {
 	}
 	s, err := c.Prepare(command)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 	var r *mysql.Result
 	r, err = s.Execute(args...)
@@ -401,7 +401,7 @@ func (c *Conn) Execute(command string, args ...any) (*mysql.Result, error) {
 // is up to the implementation of perResultCallback.
 func (c *Conn) ExecuteMultiple(query string, perResultCallback ExecPerResultCallback) (*mysql.Result, error) {
 	if err := c.execSend(query); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	var err error
@@ -413,7 +413,7 @@ func (c *Conn) ExecuteMultiple(query string, perResultCallback ExecPerResultCall
 	for {
 		bs.B, err = c.ReadPacketReuseMem(bs.B[:0])
 		if err != nil {
-			return nil, errors.Trace(err)
+			return nil, err
 		}
 
 		switch bs.B[0] {
@@ -454,7 +454,7 @@ func (c *Conn) ExecuteMultiple(query string, perResultCallback ExecPerResultCall
 // ExecuteSelectStreaming should be used only for SELECT queries with a large response resultset for memory preserving.
 func (c *Conn) ExecuteSelectStreaming(command string, result *mysql.Result, perRowCallback SelectPerRowCallback, perResultCallback SelectPerResultCallback) error {
 	if err := c.execSend(command); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return c.readResultStreaming(false, result, perRowCallback, perResultCallback)
@@ -502,7 +502,7 @@ func (c *Conn) streamLocalInfileChunks(r io.Reader) error {
 				if tErr := c.writeLocalInfileTerminator(); tErr != nil {
 					log.Printf("go-mysql: failed to send LOCAL INFILE terminator after write error: %v", tErr)
 				}
-				return errors.Trace(werr)
+				return werr
 			}
 			sentData = true
 		}
@@ -515,11 +515,11 @@ func (c *Conn) streamLocalInfileChunks(r io.Reader) error {
 					log.Printf("go-mysql: failed to send LOCAL INFILE terminator after read error: %v", tErr)
 				}
 			}
-			return errors.Trace(err)
+			return err
 		}
 	}
 	if err := c.writeLocalInfileTerminator(); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	return nil
 }
@@ -546,7 +546,7 @@ func (c *Conn) sendLocalInfileContentAndAwaitResult(reader io.Reader, relayErr e
 	}
 	resp, err := c.ReadPacket()
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 	if len(resp) == 0 {
 		return nil, errors.New("unexpected empty packet after LOCAL INFILE")
@@ -559,15 +559,15 @@ func (c *Conn) sendLocalInfileContentAndAwaitResult(reader io.Reader, relayErr e
 	case mysql.ERR_HEADER:
 		respErr = c.handleErrorPacket(resp)
 	default:
-		respErr = errors.Errorf("unexpected packet after LOCAL INFILE: 0x%x", resp[0])
+		respErr = fmt.Errorf("unexpected packet after LOCAL INFILE: 0x%x", resp[0])
 	}
 	if relayErr != nil {
 		if respErr != nil {
-			return nil, errors.Errorf("local infile relay failed: %v; server response: %v", relayErr, respErr)
+			return nil, fmt.Errorf("local infile relay failed: %v; server response: %v", relayErr, respErr)
 		}
-		return nil, errors.Trace(relayErr)
+		return nil, relayErr
 	}
-	return result, errors.Trace(respErr)
+	return result, respErr
 }
 
 // ExecQueryRelayLocalInfile sends COM_QUERY and handles the LOCAL INFILE protocol when the server
@@ -613,11 +613,11 @@ func (c *Conn) sendLocalInfileContentAndAwaitResult(reader io.Reader, relayErr e
 //	})
 func (c *Conn) ExecQueryRelayLocalInfile(query string, relayFile func(filename []byte) (io.Reader, error)) (*mysql.Result, error) {
 	if err := c.execSend(query); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 	data, err := c.ReadPacket()
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 	if len(data) == 0 {
 		return nil, errors.New("unexpected empty packet from server")
@@ -634,19 +634,19 @@ func (c *Conn) ExecQueryRelayLocalInfile(query string, relayFile func(filename [
 		}
 		return c.sendLocalInfileContentAndAwaitResult(reader, relayErr)
 	default:
-		return nil, errors.Errorf("unexpected response to COM_QUERY (expected OK, ERR, or LOCAL INFILE): 0x%x", data[0])
+		return nil, fmt.Errorf("unexpected response to COM_QUERY (expected OK, ERR, or LOCAL INFILE): 0x%x", data[0])
 	}
 }
 
 func (c *Conn) Begin() error {
 	_, err := c.exec("BEGIN")
-	return errors.Trace(err)
+	return err
 }
 
 func (c *Conn) BeginTx(readOnly bool, txIsolation string) error {
 	if txIsolation != "" {
 		if _, err := c.exec("SET TRANSACTION ISOLATION LEVEL " + txIsolation); err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	}
 	var err error
@@ -655,17 +655,17 @@ func (c *Conn) BeginTx(readOnly bool, txIsolation string) error {
 	} else {
 		_, err = c.exec("START TRANSACTION")
 	}
-	return errors.Trace(err)
+	return err
 }
 
 func (c *Conn) Commit() error {
 	_, err := c.exec("COMMIT")
-	return errors.Trace(err)
+	return err
 }
 
 func (c *Conn) Rollback() error {
 	_, err := c.exec("ROLLBACK")
-	return errors.Trace(err)
+	return err
 }
 
 // SetAttributes sets connection attributes
@@ -679,7 +679,7 @@ func (c *Conn) SetCharset(charset string) error {
 	}
 
 	if _, err := c.exec(fmt.Sprintf("SET NAMES %s", charset)); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	c.charset = charset
 	return nil
@@ -687,7 +687,7 @@ func (c *Conn) SetCharset(charset string) error {
 
 func (c *Conn) SetCollation(collation string) error {
 	if len(c.serverVersion) != 0 {
-		return errors.Trace(errors.Errorf("cannot set collation after connection is established"))
+		return errors.New("cannot set collation after connection is established")
 	}
 
 	c.collation = collation
@@ -701,7 +701,7 @@ func (c *Conn) GetCollation() string {
 // FieldList uses COM_FIELD_LIST to get a list of fields from a table
 func (c *Conn) FieldList(table string, wildcard string) ([]*mysql.Field, error) {
 	if err := c.writeCommandStrStr(mysql.COM_FIELD_LIST, table, wildcard); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	fs := make([]*mysql.Field, 0, 4)
@@ -709,7 +709,7 @@ func (c *Conn) FieldList(table string, wildcard string) ([]*mysql.Field, error) 
 	for {
 		data, err := c.ReadPacket()
 		if err != nil {
-			return nil, errors.Trace(err)
+			return nil, err
 		}
 
 		// ERR Packet
@@ -723,7 +723,7 @@ func (c *Conn) FieldList(table string, wildcard string) ([]*mysql.Field, error) 
 		}
 
 		if f, err = mysql.FieldData(data).Parse(); err != nil {
-			return nil, errors.Trace(err)
+			return nil, err
 		}
 		fs = append(fs, f)
 	}
@@ -732,7 +732,7 @@ func (c *Conn) FieldList(table string, wildcard string) ([]*mysql.Field, error) 
 func (c *Conn) SetAutoCommit() error {
 	if !c.IsAutoCommit() {
 		if _, err := c.exec("SET AUTOCOMMIT = 1"); err != nil {
-			return errors.Trace(err)
+			return err
 		}
 	}
 	return nil
@@ -773,7 +773,7 @@ func (c *Conn) ReadOKPacket() (*mysql.Result, error) {
 func (c *Conn) exec(query string) (*mysql.Result, error) {
 	err := c.execSend(query)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 	return c.readResult(false)
 }
@@ -821,7 +821,7 @@ func (c *Conn) execSend(query string) error {
 	}
 
 	if err := c.writeCommandBuf(mysql.COM_QUERY, buf.Bytes()); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	return nil

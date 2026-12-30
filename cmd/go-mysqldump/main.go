@@ -6,8 +6,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/pingcap/errors"
-
 	"github.com/go-mysql-org/go-mysql/dump"
 )
 
@@ -30,7 +28,7 @@ func main() {
 
 	d, err := dump.NewDumper(*execution, *addr, *user, *password)
 	if err != nil {
-		fmt.Printf("Create Dumper error: %v\n", errors.ErrorStack(err))
+		fmt.Printf("Create Dumper error: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -58,7 +56,7 @@ func main() {
 	if len(*output) > 0 {
 		f, err = os.OpenFile(*output, os.O_CREATE|os.O_WRONLY, 0o644)
 		if err != nil {
-			fmt.Printf("Open file error %v\n", errors.ErrorStack(err))
+			fmt.Printf("Open file error %v\n", err)
 			os.Exit(1)
 		}
 	}
@@ -66,7 +64,7 @@ func main() {
 	defer f.Close()
 
 	if err = d.Dump(f); err != nil {
-		fmt.Printf("Dump MySQL error %v\n", errors.ErrorStack(err))
+		fmt.Printf("Dump MySQL error %v\n", err)
 		os.Exit(1)
 	}
 }

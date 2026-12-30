@@ -1,10 +1,10 @@
 package mysql
 
 import (
+	"fmt"
 	"strconv"
 
 	"github.com/go-mysql-org/go-mysql/utils"
-	"github.com/pingcap/errors"
 )
 
 type RowData []byte
@@ -30,7 +30,7 @@ func (p RowData) ParseText(f []*Field, dst []FieldValue) ([]FieldValue, error) {
 	for i := range f {
 		v, isNull, n, err = LengthEncodedString(p[pos:])
 		if err != nil {
-			return nil, errors.Trace(err)
+			return nil, err
 		}
 
 		pos += n
@@ -65,7 +65,7 @@ func (p RowData) ParseText(f []*Field, dst []FieldValue) ([]FieldValue, error) {
 			}
 
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 		}
 	}
@@ -183,7 +183,7 @@ func (p RowData) ParseBinary(f []*Field, dst []FieldValue) ([]FieldValue, error)
 			v, isNull, n, err = LengthEncodedString(p[pos:])
 			pos += n
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 
 			if !isNull {
@@ -198,7 +198,7 @@ func (p RowData) ParseBinary(f []*Field, dst []FieldValue) ([]FieldValue, error)
 			v, isNull, n, err = LengthEncodedString(p[pos:])
 			pos += n
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 
 			if isNull {
@@ -209,11 +209,11 @@ func (p RowData) ParseBinary(f []*Field, dst []FieldValue) ([]FieldValue, error)
 			data[i].Type = FieldValueTypeString
 			data[i].str, err = formatBinaryTemporal(f[i].Type, v)
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 
 		default:
-			return nil, errors.Errorf("stmt unknown field type %d %s", f[i].Type, f[i].Name)
+			return nil, fmt.Errorf("stmt unknown field type %d %s", f[i].Type, f[i].Name)
 		}
 	}
 

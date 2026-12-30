@@ -7,7 +7,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	sqldriver "database/sql/driver"
-	goErrors "errors"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -20,7 +20,6 @@ import (
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/utils"
-	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 )
 
@@ -128,7 +127,7 @@ func ParseDSN(dsn string) (Connector, error) {
 		dsn = compatDSNre.ReplaceAllString(dsn, "$1$2")
 		parsedDSN, parseErr = url.Parse(dsn)
 		if parseErr != nil {
-			return ci, errors.Errorf("invalid dsn, must be user:password@addr[/db[?param=X]]")
+			return ci, errors.New("invalid dsn, must be user:password@addr[/db[?param=X]]")
 		}
 	}
 
@@ -173,7 +172,7 @@ func (ci Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 	configuredOptions := make([]client.Option, 0, len(ci.Params))
 	for key, values := range ci.Params {
 		if len(values) == 0 {
-			return nil, errors.Errorf("connection option %s requires a value", key)
+			return nil, fmt.Errorf("connection option %s requires a value", key)
 		}
 
 		value := values[0]
@@ -196,7 +195,7 @@ func (ci Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 				customTLSMutex.Unlock()
 				if tlsCfg == nil {
 					// Without a config the client would connect in plaintext.
-					return nil, errors.Errorf("%s=custom requires a TLS config for address %q: set it with SetCustomTLSConfig", key, ci.Addr)
+					return nil, fmt.Errorf("%s=custom requires a TLS config for address %q: set it with SetCustomTLSConfig", key, ci.Addr)
 				}
 				configuredOptions = append(configuredOptions, func(tlsCfg *tls.Config) client.Option {
 					return func(c *client.Conn) error {
@@ -210,11 +209,11 @@ func (ci Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 				// See description for "true".
 				configuredOptions = append(configuredOptions, UseSslSkipVerifyOption)
 			default:
-				return nil, errors.Errorf("supported options for %s are true,false,custom or skip-verify", key)
+				return nil, fmt.Errorf("supported options for %s are true,false,custom or skip-verify", key)
 			}
 		case "timeout":
 			if timeout, err = time.ParseDuration(value); err != nil {
-				return nil, errors.Wrap(err, "invalid duration value for timeout option")
+				return nil, fmt.Errorf("invalid duration value for timeout option: %w", err)
 			}
 		case "retries":
 			// by default keep the golang database/sql retry behavior enabled unless
@@ -229,7 +228,7 @@ func (ci Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 				}(option, value)
 				configuredOptions = append(configuredOptions, opt)
 			} else {
-				return nil, errors.Errorf("unsupported connection option: %s", key)
+				return nil, fmt.Errorf("unsupported connection option: %s", key)
 			}
 		}
 	}
@@ -323,7 +322,7 @@ func (c *Conn) CheckNamedValue(nv *sqldriver.NamedValue) error {
 		}
 		// we've found an error, if the error is driver.ErrSkip then
 		// keep looking otherwise return the unknown error
-		if !goErrors.Is(err, sqldriver.ErrSkip) {
+		if !errors.Is(err, sqldriver.ErrSkip) {
 			return err
 		}
 	}
@@ -348,7 +347,7 @@ func (c *Conn) Ping(ctx context.Context) error {
 func (c *Conn) Prepare(query string) (sqldriver.Stmt, error) {
 	st, err := c.Conn.Prepare(query)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	return &stmt{Stmt: st, connectionState: c.state}, nil
@@ -367,7 +366,7 @@ func (c *Conn) Close() error {
 func (c *Conn) Begin() (sqldriver.Tx, error) {
 	err := c.Conn.Begin()
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	return &tx{c.Conn}, nil
@@ -391,7 +390,7 @@ func (c *Conn) BeginTx(ctx context.Context, opts sqldriver.TxOptions) (sqldriver
 	}
 	err := c.Conn.BeginTx(opts.ReadOnly, txIsolation)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 	return &tx{c.Conn}, nil
 }
@@ -426,7 +425,7 @@ func (s *state) replyError(err error) error {
 	// do the database/sql package can discard it instead of placing it back in the
 	// sql.DB pool.
 	s.valid = !isBadConnection
-	return errors.Trace(err)
+	return err
 }
 
 func (c *Conn) Exec(query string, args []sqldriver.Value) (sqldriver.Result, error) {
@@ -649,7 +648,7 @@ func SetCustomTLSConfig(dsn string, caPem []byte, certPem []byte, keyPem []byte,
 		// A DSN without a scheme, or with tcp(host:port).
 		ci, err := ParseDSN(dsn)
 		if err != nil || ci.Addr == "" {
-			return errors.Errorf("unable to parse DSN, need to extract address to use as key for storing custom TLS config")
+			return errors.New("unable to parse DSN, need to extract address to use as key for storing custom TLS config")
 		}
 		addr = ci.Addr
 	}

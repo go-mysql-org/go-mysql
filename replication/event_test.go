@@ -522,8 +522,7 @@ var (
 
 // eventErrorPaths returns the ways an application reads events that report a
 // decode error as an *EventError. Each one reads the events until the first
-// error and returns it. Parse returns the *EventError itself, the others wrap
-// it with errors.Trace. optionalMetaDecodeFunc, if not nil, is set on the
+// error and returns it. optionalMetaDecodeFunc, if not nil, is set on the
 // parser, or on the BinlogSyncer for GetEvent.
 func eventErrorPaths(events [][]byte, optionalMetaDecodeFunc func([]byte) error) []struct {
 	name string

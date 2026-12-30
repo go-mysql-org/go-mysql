@@ -62,7 +62,7 @@ func (h dupEntryExecHandler) HandleStmtExecute(any, string, []any) (*mysql.Resul
 	return nil, mysql.NewError(mysql.ER_DUP_ENTRY, "Duplicate entry '1' for key 'PRIMARY'")
 }
 
-// errors.Trace around HandleStmtExecute must not turn ER_DUP_ENTRY into ER_UNKNOWN_ERROR.
+// An error from HandleStmtExecute must not turn ER_DUP_ENTRY into ER_UNKNOWN_ERROR.
 func TestHandleStmtExecuteDupEntryOnWire(t *testing.T) {
 	const msg = "Duplicate entry '1' for key 'PRIMARY'"
 	c := &Conn{

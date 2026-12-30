@@ -3,6 +3,7 @@ package replication
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -12,7 +13,6 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-	"github.com/pingcap/errors"
 
 	"github.com/go-mysql-org/go-mysql/utils"
 )
@@ -119,15 +119,15 @@ type OnEventFunc func(*BinlogEvent) error
 func (p *BinlogParser) ParseFile(name string, offset int64, onEvent OnEventFunc) error {
 	f, err := os.Open(name)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	}
 	defer f.Close()
 
 	b := make([]byte, 4)
 	if _, err = f.Read(b); err != nil {
-		return errors.Trace(err)
+		return err
 	} else if !bytes.Equal(b, BinLogFileHeader) {
-		return errors.Errorf("%s is not a valid binlog file, head 4 bytes must fe'bin' ", name)
+		return fmt.Errorf("%s is not a valid binlog file, head 4 bytes must fe'bin' ", name)
 	}
 
 	if offset < 4 {
@@ -135,16 +135,16 @@ func (p *BinlogParser) ParseFile(name string, offset int64, onEvent OnEventFunc)
 	} else if offset > 4 {
 		//  FORMAT_DESCRIPTION event should be read by default always (despite that fact passed offset may be higher than 4)
 		if _, err = f.Seek(4, io.SeekStart); err != nil {
-			return errors.Errorf("seek %s to %d error %v", name, offset, err)
+			return fmt.Errorf("seek %s to %d error %v", name, offset, err)
 		}
 
 		if err = p.parseFormatDescriptionEvent(f, onEvent); err != nil {
-			return errors.Annotatef(err, "parse FormatDescriptionEvent")
+			return fmt.Errorf("parse FormatDescriptionEvent: %w", err)
 		}
 	}
 
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
-		return errors.Errorf("seek %s to %d error %v", name, offset, err)
+		return fmt.Errorf("seek %s to %d error %v", name, offset, err)
 	}
 
 	return p.ParseReader(f, onEvent)
@@ -171,23 +171,23 @@ func (p *BinlogParser) parseSingleEvent(r io.Reader, onEvent OnEventFunc) (bool,
 	if n, err = io.CopyN(buf, r, EventHeaderSize); err == io.EOF {
 		return true, nil
 	} else if err != nil {
-		return false, errors.Errorf("get event header err %v, need %d but got %d", err, EventHeaderSize, n)
+		return false, fmt.Errorf("get event header err %v, need %d but got %d", err, EventHeaderSize, n)
 	}
 
 	var h *EventHeader
 	h, err = p.parseHeader(buf.Bytes())
 	if err != nil {
-		return false, errors.Trace(err)
+		return false, err
 	}
 
 	if h.EventSize < uint32(EventHeaderSize) {
-		return false, errors.Errorf("invalid event header, event size is %d, too small", h.EventSize)
+		return false, fmt.Errorf("invalid event header, event size is %d, too small", h.EventSize)
 	}
 	if n, err = io.CopyN(buf, r, int64(h.EventSize-EventHeaderSize)); err != nil {
-		return false, errors.Errorf("get event err %v, need %d but got %d", err, h.EventSize, n)
+		return false, fmt.Errorf("get event err %v, need %d but got %d", err, h.EventSize, n)
 	}
 	if buf.Len() != int(h.EventSize) {
-		return false, errors.Errorf("invalid raw data size in event %s, need %d but got %d", h.EventType, h.EventSize, buf.Len())
+		return false, fmt.Errorf("invalid raw data size in event %s, need %d but got %d", h.EventType, h.EventSize, buf.Len())
 	}
 
 	var rawData []byte
@@ -195,7 +195,7 @@ func (p *BinlogParser) parseSingleEvent(r io.Reader, onEvent OnEventFunc) (bool,
 	bodyLen := int(h.EventSize) - EventHeaderSize
 	body := rawData[EventHeaderSize:]
 	if len(body) != bodyLen {
-		return false, errors.Errorf("invalid body data size in event %s, need %d but got %d", h.EventType, bodyLen, len(body))
+		return false, fmt.Errorf("invalid body data size in event %s, need %d but got %d", h.EventType, bodyLen, len(body))
 	}
 
 	var e Event
@@ -204,11 +204,11 @@ func (p *BinlogParser) parseSingleEvent(r io.Reader, onEvent OnEventFunc) (bool,
 		if err == errMissingTableMapEvent {
 			return false, nil
 		}
-		return false, errors.Trace(err)
+		return false, err
 	}
 
 	if err = onEvent(&BinlogEvent{RawData: rawData, Header: h, Event: e}); err != nil {
-		return false, errors.Trace(err)
+		return false, err
 	}
 
 	return false, nil
@@ -221,7 +221,7 @@ func (p *BinlogParser) ParseReader(r io.Reader, onEvent OnEventFunc) error {
 			if err == errMissingTableMapEvent {
 				continue
 			}
-			return errors.Trace(err)
+			return err
 		}
 
 		if done {
@@ -299,10 +299,10 @@ func (p *BinlogParser) getPayloadDecoder() (*zstd.Decoder, error) {
 	concurrency = max(concurrency, 0)
 	d, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(concurrency))
 	if err != nil {
-		return nil, errors.Wrapf(err, "create zstd payload decoder with concurrency %d", concurrency)
+		return nil, fmt.Errorf("create zstd payload decoder with concurrency %d: %w", concurrency, err)
 	}
 	if d == nil {
-		return nil, errors.Errorf("zstd.NewReader returned nil decoder without error, concurrency %d", concurrency)
+		return nil, fmt.Errorf("zstd.NewReader returned nil decoder without error, concurrency %d", concurrency)
 	}
 	return d, nil
 }

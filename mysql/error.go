@@ -1,9 +1,8 @@
 package mysql
 
 import (
+	"errors"
 	"fmt"
-
-	"github.com/pingcap/errors"
 )
 
 var (

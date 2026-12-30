@@ -2,6 +2,7 @@ package canal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -21,7 +22,6 @@ import (
 	"github.com/go-mysql-org/go-mysql/replication"
 	"github.com/go-mysql-org/go-mysql/schema"
 	"github.com/go-mysql-org/go-mysql/utils"
-	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser"
 )
 
@@ -102,23 +102,23 @@ func NewCanal(cfg *Config) (*Canal, error) {
 	var err error
 
 	if err = c.prepareDumper(); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	if err = c.prepareSyncer(); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	if err := c.checkBinlogRowFormat(); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	if err := c.checkTableCase(); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	if err := c.initTableFilter(); err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 
 	return c, nil
@@ -130,7 +130,7 @@ func (c *Canal) initTableFilter() error {
 		for i, val := range c.cfg.IncludeTableRegex {
 			reg, err := regexp.Compile(val)
 			if err != nil {
-				return errors.Trace(err)
+				return err
 			}
 			c.includeTableRegex[i] = reg
 		}
@@ -141,7 +141,7 @@ func (c *Canal) initTableFilter() error {
 		for i, val := range c.cfg.ExcludeTableRegex {
 			reg, err := regexp.Compile(val)
 			if err != nil {
-				return errors.Trace(err)
+				return err
 			}
 			c.excludeTableRegex[i] = reg
 		}
@@ -163,7 +163,7 @@ func (c *Canal) prepareDumper() error {
 
 	if c.dumper, err = dump.NewDumper(dumpPath,
 		c.cfg.Addr, c.cfg.User, c.cfg.Password); err != nil {
-		return errors.Trace(err)
+		return err
 	}
 
 	if c.dumper == nil {
@@ -259,15 +259,14 @@ func (c *Canal) run() error {
 
 		if err != nil {
 			c.cfg.Logger.Error("canal dump mysql err", slog.Any("error", err))
-			return errors.Trace(err)
+			return err
 		}
 	}
 
-	if err := c.runSyncBinlog(); err != nil {
-		if errors.Cause(err) != context.Canceled {
-			c.cfg.Logger.Error("canal start sync binlog err", slog.Any("error", err))
-			return errors.Trace(err)
-		}
+	// runSyncBinlog only returns on an error.
+	if err := c.runSyncBinlog(); !errors.Is(err, context.Canceled) {
+		c.cfg.Logger.Error("canal start sync binlog err", slog.Any("error", err))
+		return err
 	}
 
 	return nil
@@ -394,7 +393,7 @@ func (c *Canal) GetTable(db string, table string) (*schema.Table, error) {
 			c.errorTablesGetTime[key] = utils.Now()
 			c.tableLock.Unlock()
 			// log error and return ErrMissingTableMeta
-			c.cfg.Logger.Error("canal get table meta err", slog.Any("error", errors.Trace(err)))
+			c.cfg.Logger.Error("canal get table meta err", slog.Any("error", err))
 			return nil, schema.ErrMissingTableMeta
 		}
 		return nil, err
@@ -459,12 +458,12 @@ func (c *Canal) CheckBinlogRowImage(image string) error {
 	if c.cfg.Flavor == mysql.MySQLFlavor {
 		res, err := c.Execute(`SHOW GLOBAL VARIABLES LIKE 'binlog_row_image'`)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 		// MySQL has binlog row image from 5.6, so older will return empty
 		rowImage, _ := res.GetString(0, 1)
 		if rowImage != "" && !strings.EqualFold(rowImage, image) {
-			return errors.Errorf("MySQL uses %s binlog row image, but we want %s", rowImage, image)
+			return fmt.Errorf("MySQL uses %s binlog row image, but we want %s", rowImage, image)
 		}
 	}
 
@@ -474,9 +473,9 @@ func (c *Canal) CheckBinlogRowImage(image string) error {
 func (c *Canal) checkBinlogRowFormat() error {
 	res, err := c.Execute(`SHOW GLOBAL VARIABLES LIKE 'binlog_format';`)
 	if err != nil {
-		return errors.Trace(err)
+		return err
 	} else if f, _ := res.GetString(0, 1); f != "ROW" {
-		return errors.Errorf("binlog must ROW format, but %s now", f)
+		return fmt.Errorf("binlog must ROW format, but %s now", f)
 	}
 
 	return nil
@@ -487,8 +486,9 @@ func (c *Canal) checkBinlogRowFormat() error {
 func (c *Canal) checkTableCase() error {
 	res, err := c.Execute(`SHOW GLOBAL VARIABLES LIKE 'lower_case_table_names'`)
 	if err != nil {
-		if _, ok := errors.Cause(err).(*mysql.MyError); !ok {
-			return errors.Trace(err)
+		var myErr *mysql.MyError
+		if !errors.As(err, &myErr) {
+			return err
 		}
 		c.cfg.Logger.Warn("failed to read lower_case_table_names, assuming that table names are case-sensitive",
 			slog.String("error", err.Error()))
@@ -541,11 +541,11 @@ func (c *Canal) prepareSyncer() error {
 	} else {
 		host, port, err := net.SplitHostPort(c.cfg.Addr)
 		if err != nil {
-			return errors.Errorf("invalid MySQL address format %s, must host:port", c.cfg.Addr)
+			return fmt.Errorf("invalid MySQL address format %s, must host:port", c.cfg.Addr)
 		}
 		portNumber, err := strconv.ParseUint(port, 10, 16)
 		if err != nil {
-			return errors.Trace(err)
+			return err
 		}
 
 		cfg.Host = host
@@ -582,7 +582,7 @@ func (c *Canal) Execute(cmd string, args ...any) (rr *mysql.Result, err error) {
 		if c.conn == nil {
 			c.conn, err = c.connect(argF...)
 			if err != nil {
-				return nil, errors.Trace(err)
+				return nil, err
 			}
 		}
 
