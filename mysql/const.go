@@ -183,6 +183,22 @@ const (
 	MYSQL_TYPE_TIME2
 )
 
+// Types of MariaDB COMPRESSED columns, seen only in binlog table map events.
+// https://github.com/MariaDB/server/blob/mariadb-11.4.14/include/mysql_com.h#L520-L522
+const (
+	MYSQL_TYPE_BLOB_COMPRESSED    = 140
+	MYSQL_TYPE_VARCHAR_COMPRESSED = 141
+)
+
+// Compression methods of a MariaDB COMPRESSED column value, the high 4 bits of
+// its first byte. MariaDB has no named constants for them: it looks the method
+// up by number in compression_methods, where only 8 (zlib) is set.
+// https://github.com/MariaDB/server/blob/mariadb-11.4.14/sql/field_comp.cc#L136-L154
+const (
+	MARIADB_COMPRESSED_AS_IS = 0
+	MARIADB_COMPRESSED_ZLIB  = 8
+)
+
 const MYSQL_TYPE_VECTOR = 0xf2
 
 const (
