@@ -178,6 +178,7 @@ func processWithHandler(b *BinlogSyncer, s *BinlogStreamer, backupHandler *Backu
 		case err := <-s.ech:
 			return errors.Trace(err)
 		case e := <-s.ch:
+			s.release(e)
 			err := backupHandler.HandleEvent(e)
 			if err != nil {
 				return errors.Trace(err)
