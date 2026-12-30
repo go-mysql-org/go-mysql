@@ -193,7 +193,8 @@ type BackupEventHandler struct {
 	w       io.WriteCloser
 	mutex   sync.Mutex
 
-	filename string
+	filename     string
+	openFilename string // name of the file w writes to
 }
 
 func NewBackupEventHandler(handlerFunction func(filename string) (io.WriteCloser, error)) *BackupEventHandler {
@@ -219,6 +220,13 @@ func (h *BackupEventHandler) HandleEvent(e *BinlogEvent) error {
 			return nil
 		}
 	case FORMAT_DESCRIPTION_EVENT:
+		// A dump that resumes in the middle of a file, as after a reconnect,
+		// starts with that file's format description event again, with a log
+		// position of 0. The file is already open: keep appending to it.
+		if offset == 0 && h.w != nil && h.openFilename == h.filename {
+			return nil
+		}
+
 		if h.w != nil {
 			if err = h.w.Close(); err != nil {
 				h.w = nil
@@ -234,6 +242,7 @@ func (h *BackupEventHandler) HandleEvent(e *BinlogEvent) error {
 		if err != nil {
 			return errors.Trace(err)
 		}
+		h.openFilename = h.filename
 
 		// Write binlog header 0xfebin
 		_, err = h.w.Write(BinLogFileHeader)

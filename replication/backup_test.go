@@ -1,11 +1,13 @@
 package replication
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"os"
 	"path"
+	"testing"
 	"time"
 
 	"github.com/google/uuid"
@@ -195,4 +197,52 @@ func modeLabel(isSynchronous bool) string {
 		return "synchronous"
 	}
 	return "asynchronous"
+}
+
+type memoryBinlog struct{ bytes.Buffer }
+
+func (*memoryBinlog) Close() error { return nil }
+
+// After a reconnect the server sends a fake rotate and the format description
+// event of the current file, with a log position of 0, before the next events.
+func TestBackupEventHandlerResumeAfterReconnect(t *testing.T) {
+	var opened []*memoryBinlog
+	h := NewBackupEventHandler(func(string) (io.WriteCloser, error) {
+		opened = append(opened, &memoryBinlog{})
+		return opened[len(opened)-1], nil
+	})
+	handle := func(eventType EventType, logPos uint32, event Event, raw string) {
+		require.NoError(t, h.HandleEvent(&BinlogEvent{
+			Header:  &EventHeader{EventType: eventType, LogPos: logPos},
+			Event:   event,
+			RawData: []byte(raw),
+		}))
+	}
+	fakeRotate := &RotateEvent{NextLogName: []byte("binlog.000001")}
+
+	handle(ROTATE_EVENT, 0, fakeRotate, "")
+	handle(FORMAT_DESCRIPTION_EVENT, 126, nil, "format;")
+	handle(XID_EVENT, 200, nil, "first;")
+	handle(ROTATE_EVENT, 0, fakeRotate, "")
+	handle(FORMAT_DESCRIPTION_EVENT, 0, nil, "format;")
+	handle(XID_EVENT, 300, nil, "second;")
+
+	require.Len(t, opened, 1)
+	require.Equal(t, string(BinLogFileHeader)+"format;first;second;", opened[0].String())
+
+	// A reused handler that starts in the middle of another file opens it.
+	handle(ROTATE_EVENT, 0, &RotateEvent{NextLogName: []byte("binlog.000002")}, "")
+	handle(FORMAT_DESCRIPTION_EVENT, 0, nil, "format;")
+	require.Len(t, opened, 2)
+}
+
+// With FillZeroLogPos the resent format description event must keep LogPos 0,
+// or the backup would take it for the start of a file.
+func TestNoDynamicLogPosForFormatDescriptionEvent(t *testing.T) {
+	b := &BinlogSyncer{cfg: BinlogSyncerConfig{Flavor: mysql.MariaDBFlavor, FillZeroLogPos: true}}
+	event := func(eventType EventType) *BinlogEvent {
+		return &BinlogEvent{Header: &EventHeader{EventType: eventType}}
+	}
+	require.False(t, b.shouldCalculateDynamicLogPos(event(FORMAT_DESCRIPTION_EVENT)))
+	require.True(t, b.shouldCalculateDynamicLogPos(event(XID_EVENT)))
 }
