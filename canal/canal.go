@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"regexp"
@@ -51,6 +52,19 @@ type Canal struct {
 	includeTableRegex []*regexp.Regexp
 	excludeTableRegex []*regexp.Regexp
 
+	// ignoreTableCase is whether the server ignores the letter case of database
+	// and table names. lower_case_table_names has 3 possible values:
+	//
+	//	0: names are case-sensitive (default on Linux)
+	//	1: names are stored in lowercase, their case is ignored (default on Windows)
+	//	2: names are stored as given, their case is ignored (default on macOS)
+	//
+	// If the case is ignored, rows events have the names in lowercase, and query
+	// events have them as they were written in the statement.
+	//
+	// See https://dev.mysql.com/doc/refman/9.7/en/identifier-case-sensitivity.html
+	ignoreTableCase bool
+
 	delay atomic.Uint32
 
 	ctx    context.Context
@@ -96,6 +110,10 @@ func NewCanal(cfg *Config) (*Canal, error) {
 	}
 
 	if err := c.checkBinlogRowFormat(); err != nil {
+		return nil, errors.Trace(err)
+	}
+
+	if err := c.checkTableCase(); err != nil {
 		return nil, errors.Trace(err)
 	}
 
@@ -401,17 +419,35 @@ func (c *Canal) ClearTableCache(db []byte, table []byte) {
 	if c.cfg.DiscardNoMetaRowEvent {
 		delete(c.errorTablesGetTime, key)
 	}
+	if c.ignoreTableCase {
+		// A DDL statement keeps the letter case it was written with, which can be
+		// another one than in the rows events. Compare the names in lowercase,
+		// like the server does.
+		key = strings.ToLower(key)
+		maps.DeleteFunc(c.tables, func(k string, _ *schema.Table) bool {
+			return strings.ToLower(k) == key
+		})
+		maps.DeleteFunc(c.errorTablesGetTime, func(k string, _ time.Time) bool {
+			return strings.ToLower(k) == key
+		})
+	}
 	c.tableLock.Unlock()
 }
 
 // SetTableCache sets table cache value for the given table
 func (c *Canal) SetTableCache(db []byte, table []byte, schema *schema.Table) {
-	key := fmt.Sprintf("%s.%s", db, table)
+	keys := []string{fmt.Sprintf("%s.%s", db, table)}
+	if c.ignoreTableCase {
+		// GetTable looks for the names as given, which are lowercase for rows events.
+		keys = append(keys, strings.ToLower(keys[0]))
+	}
 	c.tableLock.Lock()
-	c.tables[key] = schema
-	if c.cfg.DiscardNoMetaRowEvent {
-		// if get table info success, delete this key from errorTablesGetTime
-		delete(c.errorTablesGetTime, key)
+	for _, key := range keys {
+		c.tables[key] = schema
+		if c.cfg.DiscardNoMetaRowEvent {
+			// if get table info success, delete this key from errorTablesGetTime
+			delete(c.errorTablesGetTime, key)
+		}
 	}
 	c.tableLock.Unlock()
 }
@@ -443,6 +479,23 @@ func (c *Canal) checkBinlogRowFormat() error {
 		return errors.Errorf("binlog must ROW format, but %s now", f)
 	}
 
+	return nil
+}
+
+// checkTableCase checks whether the server ignores the letter case of database
+// and table names.
+func (c *Canal) checkTableCase() error {
+	res, err := c.Execute(`SHOW GLOBAL VARIABLES LIKE 'lower_case_table_names'`)
+	if err != nil {
+		if _, ok := errors.Cause(err).(*mysql.MyError); !ok {
+			return errors.Trace(err)
+		}
+		c.cfg.Logger.Warn("failed to read lower_case_table_names, assuming that table names are case-sensitive",
+			slog.String("error", err.Error()))
+		return nil
+	}
+	v, _ := res.GetString(0, 1)
+	c.ignoreTableCase = v != "" && v != "0"
 	return nil
 }
 
