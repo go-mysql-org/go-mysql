@@ -263,7 +263,9 @@ func (c *Canal) updateTable(header *replication.EventHeader, db, table string) (
 	if err = c.eventHandler.OnTableChanged(header, db, table); err != nil && errors.Cause(err) != schema.ErrTableNotExist {
 		return errors.Trace(err)
 	}
-	return err
+	// The table may already be gone, for example after DROP TABLE.
+	// That is not a reason to stop syncing.
+	return nil
 }
 
 func (c *Canal) updateReplicationDelay(ev *replication.BinlogEvent) {

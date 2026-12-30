@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	perrors "github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/stretchr/testify/require"
 
@@ -149,6 +150,88 @@ func TestHandleEventParsedQuerySkipsUnparsedHandler(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{query}, h.ddls)
 	require.Empty(t, h.queries)
+}
+
+// tableChangedRecorder lets a test choose what OnTableChanged returns.
+type tableChangedRecorder struct {
+	DummyEventHandler
+	tableErr error
+	changed  []string
+	ddls     []string
+	synced   []mysql.Position
+}
+
+func (h *tableChangedRecorder) OnTableChanged(_ *replication.EventHeader, db, table string) error {
+	h.changed = append(h.changed, db+"."+table)
+	return h.tableErr
+}
+
+func (h *tableChangedRecorder) OnDDL(_ *replication.EventHeader, _ mysql.Position, e *replication.QueryEvent) error {
+	h.ddls = append(h.ddls, string(e.Query))
+	return nil
+}
+
+func (h *tableChangedRecorder) OnPosSynced(_ *replication.EventHeader, pos mysql.Position, _ mysql.GTIDSet, _ bool) error {
+	h.synced = append(h.synced, pos)
+	return nil
+}
+
+// A handler that refreshes its own metadata in OnTableChanged gets ErrTableNotExist
+// after a DROP TABLE. Canal must ignore it and keep syncing.
+func TestHandleEventTableChangedIgnoresTableNotExist(t *testing.T) {
+	tests := []struct {
+		name       string
+		handlerErr error
+	}{
+		{name: "plain", handlerErr: schema.ErrTableNotExist},
+		{name: "annotated", handlerErr: perrors.Annotate(schema.ErrTableNotExist, "refresh table meta")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			drop := "DROP TABLE a, b"
+			create := "CREATE TABLE a (id INT)"
+			posDrop := mysql.Position{Name: "mysql-bin.000001", Pos: 120}
+			posCreate := mysql.Position{Name: "mysql-bin.000001", Pos: 200}
+
+			h := &tableChangedRecorder{tableErr: tt.handlerErr}
+			c := newQueryEventCanal(h)
+			c.tables = map[string]*schema.Table{
+				"test.a": {Schema: "test", Name: "a"},
+				"test.b": {Schema: "test", Name: "b"},
+			}
+
+			// The error of the first table must not stop the second one,
+			// nor OnDDL and the position save.
+			require.NoError(t, c.handleEvent(queryEvent(drop, 120)))
+			require.Equal(t, []string{"test.a", "test.b"}, h.changed)
+			require.Empty(t, c.tables)
+			require.Equal(t, []string{drop}, h.ddls)
+			require.Equal(t, posDrop, c.master.Position())
+
+			// The table is created again and canal keeps going.
+			h.tableErr = nil
+			require.NoError(t, c.handleEvent(queryEvent(create, 200)))
+			require.Equal(t, []string{"test.a", "test.b", "test.a"}, h.changed)
+			require.Equal(t, []string{drop, create}, h.ddls)
+			require.Equal(t, []mysql.Position{posDrop, posCreate}, h.synced)
+			require.Equal(t, posCreate, c.master.Position())
+		})
+	}
+}
+
+// Only ErrTableNotExist is ignored, other errors from OnTableChanged still stop canal.
+func TestHandleEventTableChangedOtherErrorStops(t *testing.T) {
+	handlerErr := errors.New("handler failed")
+	h := &tableChangedRecorder{tableErr: handlerErr}
+	c := newQueryEventCanal(h)
+	start := c.master.Position()
+
+	err := c.handleEvent(queryEvent("DROP TABLE a", 120))
+	require.ErrorIs(t, err, handlerErr)
+	require.Empty(t, h.ddls)
+	require.Empty(t, h.synced)
+	require.Equal(t, start, c.master.Position())
 }
 
 type gtidRecorder struct {
