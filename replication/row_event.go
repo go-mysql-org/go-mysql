@@ -1666,7 +1666,7 @@ func (e *RowsEvent) decodeValue(data []byte, tp byte, meta uint16, isPartial boo
 		// Check it before the empty-document branch, which returns []byte{}.
 		if isPartial {
 			var diffs JsonDiffs
-			diffs, err = e.decodeJSONPartialBinary(data[meta:n])
+			diffs, err = decodeJSONPartialBinary(data[meta:n])
 			if err == nil {
 				v = diffs
 			}

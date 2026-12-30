@@ -1524,9 +1524,15 @@ func TestRowsEventPartialJSONDiffVector(t *testing.T) {
 		}
 		e := decode(t, data)
 		require.Equal(t, JsonDiffs{
-			{Op: JsonDiffOperationReplace, Path: "$.a", Value: "1"},
-			{Op: JsonDiffOperationReplace, Path: "$.b", Value: "2"},
+			{Op: JsonDiffOperationReplace, Path: "$.a", Value: JSONBinary{JSONB_INT16, 0x01, 0x00}},
+			{Op: JsonDiffOperationReplace, Path: "$.b", Value: JSONBinary{JSONB_INT16, 0x02, 0x00}},
 		}, e.Rows[0][0])
+
+		// The value is not a copy, and appending to it does not write into the
+		// next diff.
+		value := e.Rows[0][0].(JsonDiffs)[0].Value
+		require.Same(t, &data[13], &value[0])
+		require.Equal(t, len(value), cap(value))
 	})
 
 	t.Run("one replace diff", func(t *testing.T) {
@@ -1536,7 +1542,7 @@ func TestRowsEventPartialJSONDiffVector(t *testing.T) {
 			0x00, 0x03, 0x24, 0x2e, 0x61, 0x03, 0x05, 0x01, 0x00, // REPLACE $.a int16 1
 		}
 		e := decode(t, data)
-		require.Equal(t, JsonDiffs{{Op: JsonDiffOperationReplace, Path: "$.a", Value: "1"}}, e.Rows[0][0])
+		require.Equal(t, JsonDiffs{{Op: JsonDiffOperationReplace, Path: "$.a", Value: JSONBinary{JSONB_INT16, 0x01, 0x00}}}, e.Rows[0][0])
 	})
 
 	t.Run("remove in the middle", func(t *testing.T) {
@@ -1550,9 +1556,9 @@ func TestRowsEventPartialJSONDiffVector(t *testing.T) {
 		}
 		e := decode(t, data)
 		require.Equal(t, JsonDiffs{
-			{Op: JsonDiffOperationReplace, Path: "$.a", Value: "1"},
+			{Op: JsonDiffOperationReplace, Path: "$.a", Value: JSONBinary{JSONB_INT16, 0x01, 0x00}},
 			{Op: JsonDiffOperationRemove, Path: "$.b"},
-			{Op: JsonDiffOperationInsert, Path: "$.c", Value: "3"},
+			{Op: JsonDiffOperationInsert, Path: "$.c", Value: JSONBinary{JSONB_INT16, 0x03, 0x00}},
 		}, e.Rows[0][0])
 	})
 
@@ -2916,21 +2922,6 @@ func TestRowsEventDecodeRowWithoutData(t *testing.T) {
 			require.Equal(t, tc.skipped, e.SkippedColumns)
 		})
 	}
-}
-
-func TestJSONDiffErrorOmitsPath(t *testing.T) {
-	// A Replace diff at path $.canary_key whose value has an invalid JSON type.
-	data := []byte{0x00, 0x0c} // operation Replace, path length 12
-	data = append(data, "$.canary_key"...)
-	data = append(data, 0x02, 0x63, 0x00) // value length 2: type 0x63, one byte
-
-	e := &RowsEvent{}
-	_, err := e.decodeJSONPartialBinary(data)
-	require.Error(t, err)
-
-	msg := err.Error()
-	require.NotContains(t, msg, "canary_key")
-	require.Equal(t, "cannot read json diff value (diff 0, op Replace, 2 bytes): invalid json type 99", msg)
 }
 
 func TestRowsEventMariadbCompressed(t *testing.T) {
