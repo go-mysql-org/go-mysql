@@ -8,12 +8,11 @@ import (
 	"strconv"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/goccy/go-json"
 )
 
 // This file holds the MySQL-text marshalers used by jsonBinaryDecoder
 // when its mysqlTextMode flag is set. Wrapping the leaf decode returns
-// in these types lets the existing json.Marshal pass produce JSON text
+// in these types lets the existing marshalJSON pass produce JSON text
 // that is faithful to each JSONB value's original type tag where the
 // JSON text grammar can express it (DOUBLE 1.0 stays "1.0"; NEWDECIMAL
 // stays unquoted; etc.) and preserves the JSONB key order.
@@ -102,7 +101,7 @@ func (o jsonOpaque) mysqlString() []byte {
 }
 
 // jsonObject preserves JSONB key order (length-then-bytes, which is what
-// MySQL emits) instead of going through map[string]any, which json.Marshal
+// MySQL emits) instead of going through map[string]any, which marshalJSON
 // would sort lexicographically.
 type jsonObject struct {
 	keys   []string
@@ -119,7 +118,7 @@ func (o jsonObject) MarshalJSON() ([]byte, error) {
 		buf.WriteByte('"')
 		writeJSONString(&buf, []byte(k))
 		buf.WriteString(`":`)
-		vb, err := json.Marshal(o.values[i])
+		vb, err := marshalJSON(o.values[i])
 		if err != nil {
 			return nil, err
 		}
@@ -130,7 +129,7 @@ func (o jsonObject) MarshalJSON() ([]byte, error) {
 }
 
 // writeMySQLJSON writes a value that jsonBinaryDecoder returned in
-// mysqlTextMode the way MySQL shows it. Unlike json.Marshal it puts a space
+// mysqlTextMode the way MySQL shows it. Unlike marshalJSON it puts a space
 // after ',' and ':' and does not escape '<', '>' and '&'.
 func writeMySQLJSON(buf *bytes.Buffer, v any) {
 	writeString := func(s []byte) {

@@ -9,7 +9,6 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/utils"
-	"github.com/goccy/go-json"
 	"github.com/pingcap/errors"
 )
 
@@ -207,7 +206,7 @@ func jsonbGetValueEntrySize(isSmall bool) int {
 // decodeJSONBinary decodes the JSON binary encoding data and returns the
 // common JSON encoding data. When RenderJSONAsMySQLText is set on the
 // parent RowsEvent the decoder wraps leaf values in MySQL-text marshalers
-// (see json_mysql_text.go) so json.Marshal produces MySQL's textual JSON
+// (see json_mysql_text.go) so marshalJSON produces MySQL's textual JSON
 // form, faithful to each JSONB value's original type tag where the JSON
 // text grammar can express it. Not every tag survives a text round trip;
 // see BinlogSyncerConfig.RenderJSONAsMySQLText for the list.
@@ -235,7 +234,7 @@ func (e *RowsEvent) decodeJSONBinary(data []byte) ([]byte, error) {
 		return nil, d.err
 	}
 
-	return json.Marshal(v)
+	return marshalJSON(v)
 }
 
 type jsonBinaryDecoder struct {
@@ -427,7 +426,7 @@ func (d *jsonBinaryDecoder) decodeObjectOrArray(data []byte, isSmall bool, isObj
 
 	if d.mysqlTextMode {
 		// Preserve JSONB key order (length-then-bytes, which is what MySQL
-		// emits) instead of going through map[string]any, which json.Marshal
+		// emits) instead of going through map[string]any, which marshalJSON
 		// would sort lexicographically.
 		return jsonObject{keys: keys, values: values}
 	}
