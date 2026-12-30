@@ -210,6 +210,13 @@ type BinlogSyncerConfig struct {
 
 	EventCacheCount int
 
+	// EventCacheBytes limits the total capacity of RawData and decompressed
+	// buffers in the asynchronous event queue, in addition to EventCacheCount.
+	// An event larger than the limit can be queued on its own. Zero or negative
+	// disables the byte limit. This excludes other allocations for decoded
+	// values, the pending event, packet read-ahead and events held by the caller.
+	EventCacheBytes int
+
 	// FillZeroLogPos enables dynamic LogPos calculation for MariaDB.
 	// When enabled, automatically adds BINLOG_SEND_ANNOTATE_ROWS_EVENT flag
 	// to ensure correct position calculation in MariaDB 11.4+.
@@ -566,6 +573,9 @@ func (b *BinlogSyncer) startDumpStream() *BinlogStreamer {
 	b.running = true
 
 	s := NewBinlogStreamerWithChanSize(b.cfg.EventCacheCount)
+	if b.cfg.EventCacheBytes > 0 {
+		s.budget = &eventCacheBudget{limit: b.cfg.EventCacheBytes}
+	}
 
 	b.wg.Add(1)
 	go b.onStream(s)
@@ -1179,13 +1189,8 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 		if err != nil {
 			return errors.Trace(err)
 		}
-	} else {
-		// Asynchronous mode: send the event to the streamer channel
-		select {
-		case s.ch <- e:
-		case <-b.ctx.Done():
-			return errors.New("sync is being closed")
-		}
+	} else if err := s.addEvent(e, b.ctx.Done(), nil); err != nil {
+		return err
 	}
 
 	if needACK {
