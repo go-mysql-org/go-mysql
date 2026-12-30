@@ -260,12 +260,13 @@ func parseStmt(stmt ast.StmtNode) (ns []*node) {
 func (c *Canal) updateTable(header *replication.EventHeader, db, table string) (err error) {
 	c.ClearTableCache([]byte(db), []byte(table))
 	c.cfg.Logger.Info("table structure changed, clear table cache", slog.String("database", db), slog.String("table", table))
-	if err = c.eventHandler.OnTableChanged(header, db, table); err != nil && errors.Cause(err) != schema.ErrTableNotExist {
-		return errors.Trace(err)
-	}
+	err = c.eventHandler.OnTableChanged(header, db, table)
 	// The table may already be gone, for example after DROP TABLE.
 	// That is not a reason to stop syncing.
-	return nil
+	if errors.Cause(err) == schema.ErrTableNotExist {
+		return nil
+	}
+	return errors.Trace(err)
 }
 
 func (c *Canal) updateReplicationDelay(ev *replication.BinlogEvent) {
