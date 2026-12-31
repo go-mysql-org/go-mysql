@@ -36,6 +36,10 @@ func (c *Canal) startSyncer() (*replication.BinlogStreamer, error) {
 func (c *Canal) runSyncBinlog() error {
 	s, err := c.startSyncer()
 	if err != nil {
+		if c.ctx.Err() != nil {
+			// Close interrupted the start.
+			return errors.Trace(c.ctx.Err())
+		}
 		return err
 	}
 
