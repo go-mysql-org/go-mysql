@@ -21,3 +21,14 @@ func TestNewDefaultConfigServerID(t *testing.T) {
 
 	require.Greater(t, len(ids), 1, "expected multiple distinct ServerIDs")
 }
+
+func TestSyncerEventCacheLimits(t *testing.T) {
+	cfg, err := NewConfig("event_cache_bytes = 4194304")
+	require.NoError(t, err)
+	cfg.EventCacheCount = 7
+
+	c := &Canal{cfg: cfg}
+	syncerCfg := c.baseSyncerConfig()
+	require.Equal(t, 7, syncerCfg.EventCacheCount)
+	require.Equal(t, 4<<20, syncerCfg.EventCacheBytes)
+}
