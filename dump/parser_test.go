@@ -95,6 +95,27 @@ e7574090-b123-11e8-8bb4-005056a29643:1'
 	}
 }
 
+type rowCollector struct {
+	testParseHandler
+	rows [][]string
+}
+
+func (h *rowCollector) Data(_, _ string, values []string) error {
+	h.rows = append(h.rows, values)
+	return nil
+}
+
+func TestParseFinalStatement(t *testing.T) {
+	const input = "INSERT INTO `orders` VALUES (1,'first');\n" +
+		"INSERT INTO `orders` VALUES (2,'last');"
+	for _, ending := range []string{"", "\n", "\r\n"} {
+		var handler rowCollector
+		err := Parse(strings.NewReader(input+ending), &handler, false)
+		require.NoError(t, err)
+		require.Equal(t, [][]string{{"1", "'first'"}, {"2", "'last'"}}, handler.rows, "ending %q", ending)
+	}
+}
+
 func TestParseFindTable(t *testing.T) {
 	tbl := []struct {
 		sql   string

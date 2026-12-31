@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/pingcap/errors"
 )
 
@@ -41,11 +40,9 @@ func Parse(r io.Reader, h ParseHandler, parseBinlogPos bool) error {
 	var binlogParsed bool
 
 	for {
-		line, err := rb.ReadString('\n')
-		if err != nil && err != io.EOF {
-			return errors.Trace(err)
-		} else if mysql.ErrorEqual(err, io.EOF) {
-			break
+		line, readErr := rb.ReadString('\n')
+		if readErr != nil && readErr != io.EOF {
+			return errors.Trace(readErr)
 		}
 
 		// Ignore '\n' on Linux or '\r\n' on Windows
@@ -95,9 +92,12 @@ func Parse(r io.Reader, h ParseHandler, parseBinlogPos bool) error {
 				return errors.Trace(err)
 			}
 		}
-	}
 
-	return nil
+		// ReadString can return a final statement together with EOF.
+		if readErr == io.EOF {
+			return nil
+		}
+	}
 }
 
 func parseValues(str string) ([]string, error) {
