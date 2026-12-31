@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/client"
 	_ "github.com/go-mysql-org/go-mysql/driver"
+	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/test_util"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -191,6 +192,10 @@ func (s *schemaTestSuite) TestSchemaInvisibleColumns() {
         ) ENGINE = INNODB;
     `)
 	if err != nil {
+		// Servers without invisible columns reject the INVISIBLE keyword.
+		var myErr *mysql.MyError
+		require.ErrorAs(s.T(), err, &myErr)
+		require.Equal(s.T(), uint16(mysql.ER_PARSE_ERROR), myErr.Code)
 		s.T().Skipf("invisible columns are not supported by this server: %v", err)
 	}
 
@@ -477,7 +482,8 @@ func TestAddColumnExtra(t *testing.T) {
 		{extra: "INVISIBLE"},
 		{extra: "DEFAULT_GENERATED"},
 		{extra: "auto_increment", isAuto: true},
-		{extra: "auto_increment INVISIBLE", isAuto: true},
+		{extra: "auto_increment INVISIBLE", isAuto: true},  // MySQL
+		{extra: "auto_increment, INVISIBLE", isAuto: true}, // MariaDB
 		{extra: "VIRTUAL GENERATED", isVirtual: true},
 		{extra: "VIRTUAL GENERATED INVISIBLE", isVirtual: true},
 		{extra: "STORED GENERATED", isStored: true},
