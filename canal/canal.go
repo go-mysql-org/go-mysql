@@ -210,6 +210,13 @@ func (c *Canal) prepareDumper() error {
 	return nil
 }
 
+// GetDelay returns the replication delay in seconds. This is how old the last
+// change was when canal read it: the local time minus the timestamp of the binlog
+// event, or 0 if the timestamp is ahead of the local clock.
+//
+// It is 0 until canal has read a change, and is only updated by the next one, so
+// it doesn't grow while canal is disconnected. Heartbeats and events about the
+// binlog file itself, like a rotate event, are not changes.
 func (c *Canal) GetDelay() uint32 {
 	return c.delay.Load()
 }
