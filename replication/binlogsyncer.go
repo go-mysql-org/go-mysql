@@ -136,6 +136,7 @@ type BinlogSyncerConfig struct {
 	//     MySQL-style text).
 	//   - Only applies to JSON columns; non-JSON DECIMAL/DATE/etc. columns
 	//     are unaffected.
+	//   - Does not affect the values in [JsonDiffs].
 	RenderJSONAsMySQLText bool
 
 	// JSONAsBinary returns a JSON document as [JSONBinary], the bytes that
@@ -144,12 +145,12 @@ type BinlogSyncerConfig struct {
 	//
 	// Some values of a JSON column still have another Go type: a SQL NULL is
 	// nil, an empty value (INSERT IGNORE can store one) is an empty []byte,
-	// and a partial update is a [JsonDiffs], whose values are text.
+	// and a partial update is a [JsonDiffs], with or without this option.
 	// MariaDB stores JSON as text, which is returned as []byte.
 	//
-	// The documents are not decoded, so a corrupted one is not an error. In
-	// JSON columns, RenderJSONAsMySQLText, UseDecimal and
-	// UseFloatWithTrailingZero then apply only to the values of JsonDiffs.
+	// The documents are not decoded, so a corrupted one is not an error.
+	// RenderJSONAsMySQLText, UseDecimal and UseFloatWithTrailingZero then have
+	// no effect on JSON columns.
 	JSONAsBinary bool
 
 	// RecvBufferSize sets the size in bytes of the operating system's receive buffer associated with the connection.
@@ -209,6 +210,13 @@ type BinlogSyncerConfig struct {
 	DiscardGTIDSet bool
 
 	EventCacheCount int
+
+	// EventCacheBytes limits the total capacity of RawData and decompressed
+	// buffers in the asynchronous event queue, in addition to EventCacheCount.
+	// An event larger than the limit can be queued on its own. Zero or negative
+	// disables the byte limit. This excludes other allocations for decoded
+	// values, the pending event, packet read-ahead and events held by the caller.
+	EventCacheBytes int
 
 	// FillZeroLogPos enables dynamic LogPos calculation for MariaDB.
 	// When enabled, automatically adds BINLOG_SEND_ANNOTATE_ROWS_EVENT flag
@@ -566,6 +574,9 @@ func (b *BinlogSyncer) startDumpStream() *BinlogStreamer {
 	b.running = true
 
 	s := NewBinlogStreamerWithChanSize(b.cfg.EventCacheCount)
+	if b.cfg.EventCacheBytes > 0 {
+		s.budget = &eventCacheBudget{limit: b.cfg.EventCacheBytes}
+	}
 
 	b.wg.Add(1)
 	go b.onStream(s)
@@ -1179,13 +1190,8 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 		if err != nil {
 			return errors.Trace(err)
 		}
-	} else {
-		// Asynchronous mode: send the event to the streamer channel
-		select {
-		case s.ch <- e:
-		case <-b.ctx.Done():
-			return errors.New("sync is being closed")
-		}
+	} else if err := s.addEvent(e, b.ctx.Done(), nil); err != nil {
+		return err
 	}
 
 	if needACK {

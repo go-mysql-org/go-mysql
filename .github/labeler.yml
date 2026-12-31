@@ -1,0 +1,29 @@
+# Configuration for .github/workflows/label-prs.yml
+# Keep the labels in sync with .github/workflows/label-issues.yml
+
+# Don't add any of these labels to PRs that touch most of the packages.
+changed-files-labels-limit: 3
+
+canal:
+  - changed-files:
+      - any-glob-to-any-file: 'canal/**'
+
+client:
+  - changed-files:
+      - any-glob-to-any-file: 'client/**'
+
+driver:
+  - changed-files:
+      - any-glob-to-any-file: 'driver/**'
+
+mysql:
+  - changed-files:
+      - any-glob-to-any-file: 'mysql/**'
+
+replication:
+  - changed-files:
+      - any-glob-to-any-file: 'replication/**'
+
+server:
+  - changed-files:
+      - any-glob-to-any-file: 'server/**'

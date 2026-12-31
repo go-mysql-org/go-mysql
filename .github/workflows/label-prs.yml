@@ -1,0 +1,17 @@
+name: Label PRs by path
+
+# pull_request_target is needed to label PRs from forks, as pull_request only
+# gets a read-only token for those. Don't check out or run code from the PR here.
+on: [pull_request_target]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  label:
+    name: Label PR
+    runs-on: ubuntu-latest
+    steps:
+      # Configured in .github/labeler.yml
+      - uses: actions/labeler@v7
