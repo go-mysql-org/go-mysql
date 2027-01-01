@@ -125,6 +125,37 @@ func (s IntervalSlice) Contain(sub IntervalSlice) bool {
 	return true
 }
 
+// Minus returns the intervals of s that are not in o, in a new slice. s and o
+// must be sorted and normalized. They are not changed and may share memory.
+func (s IntervalSlice) Minus(o IntervalSlice) IntervalSlice {
+	var n IntervalSlice
+	// j is the first subtrahend that may still overlap the current minuend.
+	// Minuends are sorted, so j only moves forward.
+	j := 0
+	for _, m := range s {
+		for j < len(o) && o[j].Stop <= m.Start {
+			j++
+		}
+		start := m.Start
+		for k := j; k < len(o) && o[k].Start < m.Stop; k++ {
+			sub := o[k]
+			if sub.Start > start {
+				n = append(n, Interval{start, sub.Start})
+			}
+			if sub.Stop > start {
+				start = sub.Stop
+			}
+			if start >= m.Stop {
+				break
+			}
+		}
+		if start < m.Stop {
+			n = append(n, Interval{start, m.Stop})
+		}
+	}
+	return n
+}
+
 func (s IntervalSlice) Equal(o IntervalSlice) bool {
 	return slices.Equal(s, o)
 }
