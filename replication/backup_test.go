@@ -236,6 +236,48 @@ func TestBackupEventHandlerResumeAfterReconnect(t *testing.T) {
 	require.Len(t, opened, 2)
 }
 
+func TestBackupEventHandlerRestartsSameFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gtid bool
+		pos  uint32
+	}{
+		{name: "GTID zero position", gtid: true},
+		{name: "GTID nonzero position", gtid: true, pos: 126},
+		{name: "file position at start", pos: 126},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var binlog *memoryBinlog
+			opens := 0
+			h := NewBackupEventHandler(func(string) (io.WriteCloser, error) {
+				binlog = &memoryBinlog{}
+				opens++
+				return binlog, nil
+			})
+			b := &BinlogSyncer{cfg: BinlogSyncerConfig{SynchronousEventHandler: h}}
+			b.setSynchronousBackupMode(tc.gtid)
+
+			handle := func(eventType EventType, pos uint32, event Event, raw string) {
+				require.NoError(t, h.HandleEvent(&BinlogEvent{
+					Header:  &EventHeader{EventType: eventType, LogPos: pos},
+					Event:   event,
+					RawData: []byte(raw),
+				}))
+			}
+			rotate := &RotateEvent{NextLogName: []byte("binlog.000001")}
+			handle(ROTATE_EVENT, 0, rotate, "")
+			handle(FORMAT_DESCRIPTION_EVENT, 126, nil, "format;")
+			handle(XID_EVENT, 200, nil, "transaction;")
+			handle(ROTATE_EVENT, 0, rotate, "")
+			handle(FORMAT_DESCRIPTION_EVENT, tc.pos, nil, "format;")
+			handle(XID_EVENT, 200, nil, "transaction;")
+
+			require.Equal(t, 2, opens)
+			require.Equal(t, string(BinLogFileHeader)+"format;transaction;", binlog.String())
+		})
+	}
+}
+
 // With FillZeroLogPos the resent format description event must keep LogPos 0,
 // or the backup would take it for the start of a file.
 func TestNoDynamicLogPosForFormatDescriptionEvent(t *testing.T) {

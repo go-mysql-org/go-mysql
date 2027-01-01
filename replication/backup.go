@@ -96,7 +96,8 @@ func (b *BinlogSyncer) StartBackupWithHandlerAndGTID(gset mysql.GTIDSet, timeout
 
 	// Set up the backup event handler
 	backupHandler := &BackupEventHandler{
-		handler: handler,
+		handler:    handler,
+		gtidBackup: true,
 	}
 
 	s, err := b.StartSyncGTID(gset)
@@ -193,6 +194,7 @@ type BackupEventHandler struct {
 	w       io.WriteCloser
 	mutex   sync.Mutex
 
+	gtidBackup   bool
 	filename     string
 	openFilename string // name of the file w writes to
 }
@@ -200,6 +202,14 @@ type BackupEventHandler struct {
 func NewBackupEventHandler(handlerFunction func(filename string) (io.WriteCloser, error)) *BackupEventHandler {
 	return &BackupEventHandler{
 		handler: handlerFunction,
+	}
+}
+
+func (b *BinlogSyncer) setSynchronousBackupMode(gtid bool) {
+	if h, ok := b.cfg.SynchronousEventHandler.(*BackupEventHandler); ok && h != nil {
+		h.mutex.Lock()
+		defer h.mutex.Unlock()
+		h.gtidBackup = gtid
 	}
 }
 
@@ -222,8 +232,9 @@ func (h *BackupEventHandler) HandleEvent(e *BinlogEvent) error {
 	case FORMAT_DESCRIPTION_EVENT:
 		// A dump that resumes in the middle of a file, as after a reconnect,
 		// starts with that file's format description event again, with a log
-		// position of 0. The file is already open: keep appending to it.
-		if offset == 0 && h.w != nil && h.openFilename == h.filename {
+		// position of 0. Keep appending only for position-based backups; a
+		// GTID reconnect can replay the events from the beginning.
+		if !h.gtidBackup && offset == 0 && h.w != nil && h.openFilename == h.filename {
 			return nil
 		}
 

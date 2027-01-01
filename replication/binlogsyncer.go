@@ -615,6 +615,7 @@ func (b *BinlogSyncer) StartSync(pos mysql.Position) (*BinlogStreamer, error) {
 
 	b.checkFlavor()
 
+	b.setSynchronousBackupMode(false)
 	return b.startDumpStream(), nil
 }
 
@@ -656,6 +657,7 @@ func (b *BinlogSyncer) StartSyncGTID(gset mysql.GTIDSet) (*BinlogStreamer, error
 
 	b.checkFlavor()
 
+	b.setSynchronousBackupMode(true)
 	return b.startDumpStream(), nil
 }
 
