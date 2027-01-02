@@ -48,6 +48,32 @@ func TestIndexOutOfRange(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestTableMapEventFlavor(t *testing.T) {
+	// a table t in the database test with one GEOMETRY column, which is a
+	// character column only for MariaDB
+	data := []byte("\x1e\x00\x00\x00\x00\x00\x01\x00\x04test\x00\x01t\x00\x01\xff\x01\x04\x01")
+	for _, tc := range []struct {
+		flavor, version string
+		mariadb         bool
+	}{
+		{"", "8.0.11", false},
+		{"", "11.4.14-MariaDB-log", true},
+		{"mysql", "11.4.14-MariaDB-log", false},
+		{"mariadb", "8.0.11", true},
+		{"MariaDB", "8.0.11", true},
+	} {
+		parser := NewBinlogParser()
+		parser.SetFlavor(tc.flavor)
+		parser.format = &FormatDescriptionEvent{
+			ServerVersion:          tc.version,
+			EventTypeHeaderLengths: bytes.Repeat([]byte{8}, int(TABLE_MAP_EVENT)),
+		}
+		e, err := parser.parseEvent(&EventHeader{EventType: TABLE_MAP_EVENT}, data, nil)
+		require.NoError(t, err)
+		require.Equal(t, tc.mariadb, e.(*TableMapEvent).IsCharacterColumn(0), "%+v", tc)
+	}
+}
+
 func TestParseEvent(t *testing.T) {
 	parser := NewBinlogParser()
 	parser.format = &FormatDescriptionEvent{

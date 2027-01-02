@@ -21,7 +21,7 @@ var (
 	user     = flag.String("user", "root", "MySQL user, must have replication privilege")
 	password = flag.String("password", "", "MySQL password")
 
-	flavor = flag.String("flavor", "mysql", "Flavor: mysql or mariadb")
+	flavor = flag.String("flavor", "", "Flavor: mysql or mariadb, detected from the server if empty")
 
 	serverID  = flag.Int("server-id", 101, "Unique Server ID")
 	mysqldump = flag.String("mysqldump", "mysqldump", "mysqldump execution path")
@@ -43,10 +43,11 @@ var (
 func main() {
 	flag.Parse()
 
-	err := mysql.ValidateFlavor(*flavor)
-	if err != nil {
-		fmt.Printf("Flavor error: %v\n", errors.ErrorStack(err))
-		os.Exit(1)
+	if *flavor != "" {
+		if err := mysql.ValidateFlavor(*flavor); err != nil {
+			fmt.Printf("Flavor error: %v\n", errors.ErrorStack(err))
+			os.Exit(1)
+		}
 	}
 
 	cfg := canal.NewDefaultConfig()
@@ -91,7 +92,7 @@ func main() {
 	var gset mysql.GTIDSet
 	if len(*gtid) > 0 {
 		var err error
-		gset, err = mysql.ParseGTIDSet(*flavor, *gtid)
+		gset, err = mysql.ParseGTIDSet(cfg.Flavor, *gtid)
 		if err != nil {
 			fmt.Printf("parse GTID set err: %v\n", err)
 			os.Exit(1)

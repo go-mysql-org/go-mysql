@@ -50,6 +50,10 @@ type fakeServer struct {
 }
 
 func newFakeServer(t *testing.T, vars ...string) *fakeServer {
+	return newFakeServerVersion(t, "8.0.11", vars...)
+}
+
+func newFakeServerVersion(t *testing.T, version string, vars ...string) *fakeServer {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	s := &fakeServer{addr: ln.Addr().String()}
@@ -57,7 +61,7 @@ func newFakeServer(t *testing.T, vars ...string) *fakeServer {
 	for i := 0; i+1 < len(vars); i += 2 {
 		s.vars = append(s.vars, []any{vars[i], vars[i+1]})
 	}
-	srv := server.NewServer("8.0.11", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
+	srv := server.NewServer(version, mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
 	t.Cleanup(func() {
 		ln.Close()
 		s.dropConns()

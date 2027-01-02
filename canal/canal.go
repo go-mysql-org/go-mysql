@@ -86,6 +86,7 @@ func NewCanal(cfg *Config) (*Canal, error) {
 		dialer := &net.Dialer{}
 		cfg.Dialer = dialer.DialContext
 	}
+	cfg.Flavor = strings.ToLower(cfg.Flavor)
 	c.cfg = cfg
 
 	c.ctx, c.cancel = context.WithCancel(context.Background())
@@ -111,6 +112,11 @@ func NewCanal(cfg *Config) (*Canal, error) {
 
 	if err := c.checkBinlogRowFormat(); err != nil {
 		return nil, errors.Trace(err)
+	}
+
+	// checkBinlogRowFormat has connected to the server.
+	if c.cfg.Flavor == "" {
+		c.cfg.Flavor = mysql.DetectFlavor(c.conn.GetServerVersion())
 	}
 
 	if err := c.checkTableCase(); err != nil {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/pingcap/errors"
 
@@ -22,7 +23,7 @@ var (
 	user     = flag.String("user", "root", "MySQL user, must have replication privilege")
 	password = flag.String("password", "", "MySQL password")
 
-	flavor = flag.String("flavor", "mysql", "Flavor: mysql or mariadb")
+	flavor = flag.String("flavor", "", "Flavor: mysql or mariadb, detected from the server if empty")
 
 	file = flag.String("file", "", "Binlog filename")
 	pos  = flag.Int("pos", 4, "Binlog position")
@@ -66,10 +67,11 @@ func main() {
 		panic("unsupported log format")
 	}
 
-	err := mysql.ValidateFlavor(*flavor)
-	if err != nil {
-		fmt.Printf("Flavor error: %v\n", errors.ErrorStack(err))
-		return
+	if *flavor != "" {
+		if err := mysql.ValidateFlavor(*flavor); err != nil {
+			fmt.Printf("Flavor error: %v\n", errors.ErrorStack(err))
+			return
+		}
 	}
 
 	b := replication.NewBinlogSyncer(cfg)
@@ -88,10 +90,20 @@ func main() {
 			err error
 		)
 		if len(*gtid) > 0 {
-			gset, err := mysql.ParseGTIDSet(*flavor, *gtid)
+			gtidFlavor := *flavor
+			if gtidFlavor == "" {
+				// There is no connection to detect the flavor from yet, but
+				// MySQL GTIDs have a colon (uuid:1-5) and MariaDB GTIDs
+				// (0-1-5) do not.
+				gtidFlavor = mysql.MariaDBFlavor
+				if strings.Contains(*gtid, ":") {
+					gtidFlavor = mysql.MySQLFlavor
+				}
+			}
+			gset, err := mysql.ParseGTIDSet(gtidFlavor, *gtid)
 			if err != nil {
 				fmt.Printf("Failed to parse gtid %s with flavor %s, error: %v\n",
-					*gtid, *flavor, errors.ErrorStack(err))
+					*gtid, gtidFlavor, errors.ErrorStack(err))
 			}
 			s, err = b.StartSyncGTID(gset)
 			if err != nil {

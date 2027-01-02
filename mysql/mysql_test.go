@@ -87,6 +87,32 @@ func TestMysqlEmptyDecode(t *testing.T) {
 	require.Equal(t, 0, n)
 }
 
+func TestDetectFlavor(t *testing.T) {
+	for version, flavor := range map[string]string{
+		"8.0.11":                        MySQLFlavor,
+		"5.7.22-log":                    MySQLFlavor,
+		"8.0.11-TiDB-v8.5.1":            MySQLFlavor,
+		"":                              MySQLFlavor,
+		"11.4.14-MariaDB-log":           MariaDBFlavor,
+		"5.5.5-10.6.16-MariaDB-1:10.6":  MariaDBFlavor, // handshake before 11.0
+		"10.11.6-mariadb-custom-suffix": MariaDBFlavor,
+	} {
+		require.Equal(t, flavor, DetectFlavor(version), version)
+	}
+}
+
+func TestParseGTIDSetFlavorCase(t *testing.T) {
+	for flavor, gtid := range map[string]string{
+		"MySQL":   "de278ad0-2106-11e4-9f8e-6edd0ca20947:1-2",
+		"MariaDB": "0-1-2",
+	} {
+		require.NoError(t, ValidateFlavor(flavor))
+		gset, err := ParseGTIDSet(flavor, gtid)
+		require.NoError(t, err)
+		require.Equal(t, gtid, gset.String())
+	}
+}
+
 func TestValidateFlavor(t *testing.T) {
 	tbls := []struct {
 		flavor string

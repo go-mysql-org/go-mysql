@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/pingcap/errors"
 
+	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/utils"
 )
 
@@ -21,7 +23,8 @@ import (
 var ErrChecksumMismatch = errors.New("binlog checksum mismatch, data may be corrupted")
 
 type BinlogParser struct {
-	// "mysql" or "mariadb", if not set, use "mysql" by default
+	// "mysql" or "mariadb", if not set, use that of the server that wrote the
+	// format description event
 	flavor string
 
 	format *FormatDescriptionEvent
@@ -272,8 +275,11 @@ func (p *BinlogParser) SetVerifyChecksum(verify bool) {
 	p.verifyChecksum = verify
 }
 
+// SetFlavor sets the flavor of the server that wrote the binlog, "mysql" or
+// "mariadb". If it is empty, the default, the parser takes the flavor from the
+// server version in the format description event.
 func (p *BinlogParser) SetFlavor(flavor string) {
-	p.flavor = flavor
+	p.flavor = strings.ToLower(flavor)
 }
 
 // getPayloadDecoder returns a zstd decoder from the parser's decoder
@@ -471,8 +477,12 @@ func (p *BinlogParser) parseEvent(h *EventHeader, data []byte, rawData []byte) (
 			case XID_EVENT:
 				e = &XIDEvent{}
 			case TABLE_MAP_EVENT:
+				flavor := p.flavor
+				if flavor == "" {
+					flavor = mysql.DetectFlavor(p.format.ServerVersion)
+				}
 				te := &TableMapEvent{
-					flavor:                 p.flavor,
+					flavor:                 flavor,
 					optionalMetaDecodeFunc: p.tableMapOptionalMetaDecodeFunc,
 				}
 				if p.format.EventTypeHeaderLengths[TABLE_MAP_EVENT-1] == 6 {

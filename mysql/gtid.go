@@ -1,6 +1,8 @@
 package mysql
 
 import (
+	"strings"
+
 	"github.com/pingcap/errors"
 )
 
@@ -23,7 +25,7 @@ type GTIDSet interface {
 }
 
 func ParseGTIDSet(flavor string, s string) (GTIDSet, error) {
-	switch flavor {
+	switch strings.ToLower(flavor) {
 	case MySQLFlavor:
 		return ParseMysqlGTIDSet(s)
 	case MariaDBFlavor:
