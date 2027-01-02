@@ -259,6 +259,23 @@ func decodeVar(data []byte, pos uint64, unsigned bool) (any, uint64, error) {
 	if len(data) < int(pos)+flen {
 		return 0, pos, fmt.Errorf("truncated data, expected length: %d", flen)
 	}
+
+	// A first byte of 0xff (8 trailing one-bits) is the 9-byte form: the first
+	// byte is a pure length marker and the value is stored, unshifted, in the
+	// following 8 little-endian bytes. Reading 9 bytes into a uint64 and
+	// shifting would both overflow and drop the high byte, so handle it apart.
+	if flen == 9 {
+		tNum := binary.LittleEndian.Uint64(data[pos+1 : pos+9])
+		pos += uint64(flen)
+		if unsigned {
+			return tNum, pos, nil
+		}
+		if positive := tNum&1 == 0; positive {
+			return int64(tNum >> 1), pos, nil
+		}
+		return int64(-(1 + (tNum >> 1))), pos, nil
+	}
+
 	var tNumBytes [8]byte
 	copy(tNumBytes[:], data[pos:int(pos)+flen])
 	tNum := binary.LittleEndian.Uint64(tNumBytes[:])
