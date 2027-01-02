@@ -928,10 +928,16 @@ func (b *BinlogSyncer) onStream(s *BinlogStreamer) {
 		}
 	}()
 
+	// ackErr is set if the last semi-sync ACK could not be sent. The connection
+	// is broken then, like after a failed read.
+	var ackErr error
+
 	for {
 		var data []byte
 		var err error
-		if b.cfg.ReadAheadBufferSize > 0 && !b.cfg.SemiSyncEnabled {
+		if ackErr != nil {
+			err, ackErr = ackErr, nil
+		} else if b.cfg.ReadAheadBufferSize > 0 && !b.cfg.SemiSyncEnabled {
 			if readAhead == nil {
 				readAhead = newPacketReadAhead(b.ctx, replicationPacketSource{b.c}, b.cfg.ReadAheadBufferSize)
 			}
@@ -1023,6 +1029,10 @@ func (b *BinlogSyncer) onStream(s *BinlogStreamer) {
 
 			// Handle the event and send ACK if necessary
 			err = b.handleEventAndACK(s, e, needACK)
+			if failed, ok := err.(*semiSyncACKError); ok {
+				ackErr = failed.error
+				continue
+			}
 			if err != nil {
 				s.closeWithError(err)
 				return
@@ -1067,6 +1077,10 @@ func (b *BinlogSyncer) parseEvent(data []byte) (event *BinlogEvent, needACK bool
 
 	return event, needACK, nil
 }
+
+// semiSyncACKError is returned by handleEventAndACK if the event was handled
+// but the ACK could not be sent.
+type semiSyncACKError struct{ error }
 
 // handleEventAndACK processes an event and sends an ACK if necessary.
 func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, needACK bool) error {
@@ -1197,7 +1211,7 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 	if needACK {
 		err := b.replySemiSyncACK(b.nextPos)
 		if err != nil {
-			return errors.Trace(err)
+			return &semiSyncACKError{errors.Trace(err)}
 		}
 	}
 
