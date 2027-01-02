@@ -855,6 +855,13 @@ func BuildSimpleBinaryResultset(names []string, values [][]any) (*Resultset, err
 				return nil, errors.Trace(err)
 			}
 
+			if t, ok := value.(time.Time); ok && t.IsZero() {
+				// FormatBinaryValue returns no bytes for a zero time.Time,
+				// but a DATETIME always starts with its length byte, which
+				// is 0 for the zero value.
+				b = []byte{0}
+			}
+
 			if r.Fields[j].Type == MYSQL_TYPE_VAR_STRING {
 				row = append(row, PutLengthEncodedString(b)...)
 			} else {
