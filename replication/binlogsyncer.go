@@ -616,6 +616,7 @@ func (b *BinlogSyncer) StartSync(pos mysql.Position) (*BinlogStreamer, error) {
 
 	b.checkFlavor()
 
+	b.setSynchronousBackupMode(false)
 	return b.startDumpStream(), nil
 }
 
@@ -657,6 +658,7 @@ func (b *BinlogSyncer) StartSyncGTID(gset mysql.GTIDSet) (*BinlogStreamer, error
 
 	b.checkFlavor()
 
+	b.setSynchronousBackupMode(true)
 	return b.startDumpStream(), nil
 }
 
@@ -1206,14 +1208,17 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 
 // shouldCalculateDynamicLogPos determines if we should calculate LogPos dynamically for MariaDB events.
 // This is needed for MariaDB 11.4+ when:
-// 1. FillZeroLogPos is enabled
-// 2. We're using MariaDB flavor
-// 3. The event has LogPos=0 (indicating server didn't set it)
-// 4. The event is not artificial (not marked with LOG_EVENT_ARTIFICIAL_F flag)
+//  1. FillZeroLogPos is enabled
+//  2. We're using MariaDB flavor
+//  3. The event has LogPos=0 (indicating server didn't set it)
+//  4. The event is not artificial (not marked with LOG_EVENT_ARTIFICIAL_F flag)
+//  5. The event is not a format description event, which the server sends again
+//     with LogPos=0 when a dump resumes in the middle of a file
 func (b *BinlogSyncer) shouldCalculateDynamicLogPos(e *BinlogEvent) bool {
 	return b.cfg.FillZeroLogPos &&
 		b.cfg.Flavor == mysql.MariaDBFlavor &&
 		e.Header.LogPos == 0 &&
+		e.Header.EventType != FORMAT_DESCRIPTION_EVENT &&
 		(e.Header.Flags&LOG_EVENT_ARTIFICIAL_F) == 0
 }
 
