@@ -23,6 +23,9 @@ import (
 
 var errSyncRunning = errors.New("Sync is running, must Close first")
 
+// killTimeout limits how long Close tries to kill the last dump connection.
+const killTimeout = 10 * time.Second
+
 // BinlogSyncerConfig is the configuration for BinlogSyncer.
 type BinlogSyncerConfig struct {
 	// ServerID is the unique ID in cluster.
@@ -267,6 +270,8 @@ type BinlogSyncer struct {
 	cfg BinlogSyncerConfig
 
 	c *client.Conn
+	// releaseConn is set until the dump on c is started, see newConnection.
+	releaseConn func() bool
 
 	wg sync.WaitGroup
 
@@ -356,13 +361,15 @@ func (b *BinlogSyncer) Close() {
 }
 
 func (b *BinlogSyncer) close() {
+	b.cfg.Logger.Info("syncer is closing...")
+
+	// Cancel before taking the lock, to interrupt a start or a reconnect that
+	// holds it.
+	b.cancel()
 	b.m.Lock()
 	defer b.m.Unlock()
 
-	b.cfg.Logger.Info("syncer is closing...")
-
 	b.running = false
-	b.cancel()
 
 	if b.c != nil {
 		// SetReadDeadline unblocks ReadPacket so onStream notices ctx cancellation.
@@ -417,7 +424,7 @@ func (b *BinlogSyncer) registerSlave() error {
 	}
 
 	var err error
-	b.c, err = b.newConnection(b.ctx)
+	b.c, b.releaseConn, err = b.newConnection(b.ctx)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -570,6 +577,21 @@ func (b *BinlogSyncer) prepare() error {
 	return nil
 }
 
+// endSetup is deferred by the functions that connect and start a dump. If there
+// is a connection without a dump, it is closed. If the setup failed and the
+// syncer is canceled, *err becomes ErrSyncClosed.
+func (b *BinlogSyncer) endSetup(err *error) {
+	if b.releaseConn != nil {
+		b.c.Close()
+		b.c = nil
+		b.releaseConn()
+		b.releaseConn = nil
+	}
+	if *err != nil && b.isClosed() {
+		*err = errors.Trace(ErrSyncClosed)
+	}
+}
+
 func (b *BinlogSyncer) startDumpStream() *BinlogStreamer {
 	b.running = true
 
@@ -600,11 +622,12 @@ func (b *BinlogSyncer) checkFlavor() {
 }
 
 // StartSync starts syncing from the `pos` position.
-func (b *BinlogSyncer) StartSync(pos mysql.Position) (*BinlogStreamer, error) {
+func (b *BinlogSyncer) StartSync(pos mysql.Position) (_ *BinlogStreamer, err error) {
 	b.cfg.Logger.Info("begin to sync binlog from position", slog.Any("position", pos))
 
 	b.m.Lock()
 	defer b.m.Unlock()
+	defer b.endSetup(&err)
 
 	if b.running {
 		return nil, errors.Trace(errSyncRunning)
@@ -621,11 +644,12 @@ func (b *BinlogSyncer) StartSync(pos mysql.Position) (*BinlogStreamer, error) {
 
 // StartSyncGTID starts syncing from the `gset` GTIDSet.
 // The syncer keeps its own copy of gset and does not modify the caller's set.
-func (b *BinlogSyncer) StartSyncGTID(gset mysql.GTIDSet) (*BinlogStreamer, error) {
+func (b *BinlogSyncer) StartSyncGTID(gset mysql.GTIDSet) (_ *BinlogStreamer, err error) {
 	b.cfg.Logger.Info("begin to sync binlog from GTID set", slog.Any("GTID set", gset))
 
 	b.m.Lock()
 	defer b.m.Unlock()
+	defer b.endSetup(&err)
 
 	if b.running {
 		return nil, errors.Trace(errSyncRunning)
@@ -642,7 +666,6 @@ func (b *BinlogSyncer) StartSyncGTID(gset mysql.GTIDSet) (*BinlogStreamer, error
 	// MariadbGTIDEvent/GTIDEvent event is received - we effectively do not have a "current GTID"
 	b.currGset = nil
 
-	var err error
 	switch b.cfg.Flavor {
 	case mysql.MariaDBFlavor:
 		err = b.writeBinlogDumpMariadbGTIDCommand(gset)
@@ -727,7 +750,7 @@ func (b *BinlogSyncer) writeBinlogDumpMysqlGTIDCommand(gset mysql.GTIDSet) error
 }
 
 // writeDumpCommand sends a dump command. From then on, c is the connection
-// that Close kills.
+// that Close kills, and canceling the syncer no longer closes it.
 func (b *BinlogSyncer) writeDumpCommand(data []byte) error {
 	if err := b.c.WritePacket(data); err != nil {
 		return err
@@ -735,6 +758,11 @@ func (b *BinlogSyncer) writeDumpCommand(data []byte) error {
 	b.lastConnectionID = b.c.GetConnectionID()
 	b.lastServerIdentity = b.connServerIdentity
 	b.lastServerTime = b.connServerTime
+	if !b.releaseConn() {
+		// The syncer was canceled just now, and that closes c.
+		return errors.Trace(ErrSyncClosed)
+	}
+	b.releaseConn = nil
 	return nil
 }
 
@@ -839,9 +867,10 @@ func (b *BinlogSyncer) replySemiSyncACK(p mysql.Position) error {
 	return nil
 }
 
-func (b *BinlogSyncer) retrySync() error {
+func (b *BinlogSyncer) retrySync() (err error) {
 	b.m.Lock()
 	defer b.m.Unlock()
+	defer b.endSetup(&err)
 
 	// Close may have canceled the syncer while we waited for the lock.
 	if b.isClosed() {
@@ -1230,7 +1259,10 @@ func (b *BinlogSyncer) LastConnectionID() uint32 {
 	return b.lastConnectionID
 }
 
-func (b *BinlogSyncer) newConnection(ctx context.Context) (*client.Conn, error) {
+// newConnection connects to the server. The client follows a context only while
+// it dials, and then waits for the server, without a limit if ReadTimeout is 0.
+// So the connection is closed when ctx is done, until release is called.
+func (b *BinlogSyncer) newConnection(ctx context.Context) (c *client.Conn, release func() bool, err error) {
 	var addr string
 	if b.cfg.Port != 0 {
 		addr = net.JoinHostPort(b.cfg.Host, strconv.Itoa(int(b.cfg.Port)))
@@ -1241,8 +1273,16 @@ func (b *BinlogSyncer) newConnection(ctx context.Context) (*client.Conn, error) 
 	timeoutCtx, cancel := context.WithTimeout(ctx, time.Second*10)
 	defer cancel()
 
-	return client.ConnectWithDialer(timeoutCtx, "", addr, b.cfg.User, b.cfg.Password,
-		"", b.cfg.Dialer, func(c *client.Conn) error {
+	release = func() bool { return true }
+	dialer := func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		conn, err := b.cfg.Dialer(dialCtx, network, address)
+		if err == nil {
+			release = context.AfterFunc(ctx, func() { _ = conn.Close() })
+		}
+		return conn, err
+	}
+	c, err = client.ConnectWithDialer(timeoutCtx, "", addr, b.cfg.User, b.cfg.Password,
+		"", dialer, func(c *client.Conn) error {
 			c.SetTLSConfig(b.cfg.TLSConfig)
 			c.SetAttributes(map[string]string{"_client_role": "binary_log_listener"})
 			if b.cfg.ReadTimeout > 0 {
@@ -1250,11 +1290,26 @@ func (b *BinlogSyncer) newConnection(ctx context.Context) (*client.Conn, error) 
 			}
 			return nil
 		})
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return c, release, nil
 }
 
-func (b *BinlogSyncer) killConnection(conn *client.Conn, id uint32) {
+// killError returns err, the reason why a kill failed, and names the time limit
+// if it was over.
+func killError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("the server did not answer in %s: %w", killTimeout, err)
+	}
+	return err
+}
+
+func (b *BinlogSyncer) killConnection(ctx context.Context, conn *client.Conn, id uint32) {
 	cmd := fmt.Sprintf("KILL %d", id)
 	if _, err := conn.Execute(cmd); err != nil {
+		err = killError(ctx, err)
 		b.cfg.Logger.Error("kill connection", slog.Any("error", err), slog.Int64("id", int64(id)))
 		// Unknown thread id
 		if code := mysql.ErrorCode(err.Error()); code != mysql.ER_NO_SUCH_THREAD {
@@ -1277,22 +1332,29 @@ func (b *BinlogSyncer) killLastConnection() {
 			slog.String("reason", "the server of the last connection is unknown"))
 		return
 	}
-	c, err := b.newConnection(context.Background())
+	// b.ctx is canceled already.
+	ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
+	defer cancel()
+	skip := func(err error) {
+		b.cfg.Logger.Warn("skip killing last connection", id, slog.String("error", killError(ctx, err).Error()))
+	}
+	c, release, err := b.newConnection(ctx)
 	if err != nil {
-		b.cfg.Logger.Warn("skip killing last connection", id, slog.String("error", err.Error()))
+		skip(err)
 		return
 	}
+	defer release()
 	defer c.Close()
 	reason, err := b.checkSameServer(c)
 	if err != nil {
-		b.cfg.Logger.Warn("skip killing last connection", id, slog.String("error", err.Error()))
+		skip(err)
 		return
 	}
 	if reason != "" {
 		b.cfg.Logger.Warn("skip killing last connection", id, slog.String("reason", reason))
 		return
 	}
-	b.killConnection(c, b.lastConnectionID)
+	b.killConnection(ctx, c, b.lastConnectionID)
 }
 
 // checkSameServer checks that conn is on the server that the last dump was
