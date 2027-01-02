@@ -235,6 +235,27 @@ func executePacket(nullBitmap []byte, types []byte, values []byte) []byte {
 	return append(data, values...)
 }
 
+func TestStmtExecuteJSONParameter(t *testing.T) {
+	h := &recordingStmtHandler{params: 2}
+	c := newStmtTestConn(h)
+	require.IsType(t, &Stmt{}, c.dispatch(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT ?, ?"...)))
+
+	types := []byte{mysql.MYSQL_TYPE_JSON, 0, mysql.MYSQL_TYPE_TINY, 0}
+	array := []byte(`[1,2,3]`)
+	_, err := c.handleStmtExecute(executePacket([]byte{0}, types, append(mysql.PutLengthEncodedString(array), 7)))
+	require.NoError(t, err)
+
+	// Reuse the bound types with a different JSON value.
+	object := []byte(`{"city":"東京"}`)
+	_, err = c.handleStmtExecute(executePacket([]byte{0}, nil, append(mysql.PutLengthEncodedString(object), 8)))
+	require.NoError(t, err)
+
+	require.Equal(t, [][]any{
+		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_JSON, Bytes: array}, int8(7)},
+		{mysql.TypedBytes{Type: mysql.MYSQL_TYPE_JSON, Bytes: object}, int8(8)},
+	}, h.args)
+}
+
 func TestStmtExecuteReusesBoundTypes(t *testing.T) {
 	h := &recordingStmtHandler{params: 2}
 	c := newStmtTestConn(h)
