@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"testing"
 	"time"
 
 	"github.com/google/uuid"
@@ -188,6 +189,24 @@ func testBackUpWithGTID(t *testSyncerSuite, isSynchronous bool) {
 		mode := modeLabel(isSynchronous)
 		t.T().Fatalf("Timeout error during backup in %s mode.", mode)
 	}
+}
+
+func TestBackupEventHandlerSkipsHeartbeats(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "binlog")
+	require.NoError(t, err)
+	defer f.Close()
+
+	h := &BackupEventHandler{w: f}
+	for _, typ := range []EventType{QUERY_EVENT, HEARTBEAT_EVENT, HEARTBEAT_LOG_EVENT_V2, XID_EVENT} {
+		require.NoError(t, h.HandleEvent(&BinlogEvent{
+			Header:  &EventHeader{EventType: typ},
+			RawData: []byte{byte(typ)},
+		}))
+	}
+
+	data, err := os.ReadFile(f.Name())
+	require.NoError(t, err)
+	require.Equal(t, []byte{byte(QUERY_EVENT), byte(XID_EVENT)}, data)
 }
 
 func modeLabel(isSynchronous bool) string {

@@ -211,6 +211,9 @@ func (h *BackupEventHandler) HandleEvent(e *BinlogEvent) error {
 	offset := e.Header.LogPos
 
 	switch e.Header.EventType {
+	case HEARTBEAT_EVENT, HEARTBEAT_LOG_EVENT_V2:
+		// Heartbeats are sent over the replication connection but aren't in the binlog.
+		return nil
 	case ROTATE_EVENT:
 		rotateEvent := e.Event.(*RotateEvent)
 		h.filename = string(rotateEvent.NextLogName)
