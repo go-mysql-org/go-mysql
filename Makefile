@@ -2,15 +2,15 @@ all: build
 
 GO111MODULE=on
 MYSQL_VERSION ?= 8.0
-MARIADB_VERSION ?= 11.8.8
+MARIADB_VERSION ?= 11.8.10
 GO ?= go
 
 build:
-	${GO} build -o bin/go-mysqlbinlog cmd/go-mysqlbinlog/main.go
-	${GO} build -o bin/go-mysqldump cmd/go-mysqldump/main.go
-	${GO} build -o bin/go-canal cmd/go-canal/main.go
-	${GO} build -o bin/go-binlogparser cmd/go-binlogparser/main.go
-	${GO} build -o bin/go-mysqlserver cmd/go-mysqlserver/main.go
+	${GO} build -o bin/go-mysqlbinlog ./cmd/go-mysqlbinlog/
+	${GO} build -o bin/go-mysqldump ./cmd/go-mysqldump/
+	${GO} build -o bin/go-canal ./cmd/go-canal/
+	${GO} build -o bin/go-binlogparser ./cmd/go-binlogparser/
+	${GO} build -o bin/go-mysqlserver ./cmd/go-mysqlserver/
 
 test:
 	${GO} test --race -timeout 2m ./...

@@ -506,8 +506,8 @@ func (c *Canal) checkTableCase() error {
 	return nil
 }
 
-func (c *Canal) prepareSyncer() error {
-	cfg := replication.BinlogSyncerConfig{
+func (c *Canal) baseSyncerConfig() replication.BinlogSyncerConfig {
+	return replication.BinlogSyncerConfig{
 		ServerID:                c.cfg.ServerID,
 		Flavor:                  c.cfg.Flavor,
 		User:                    c.cfg.User,
@@ -526,6 +526,7 @@ func (c *Canal) prepareSyncer() error {
 		Dialer:                  c.cfg.Dialer,
 		Localhost:               c.cfg.Localhost,
 		EventCacheCount:         c.cfg.EventCacheCount,
+		EventCacheBytes:         c.cfg.EventCacheBytes,
 		FillZeroLogPos:          c.cfg.FillZeroLogPos,
 
 		RowsEventDecodeFunc: func(event *replication.RowsEvent, data []byte) error {
@@ -542,7 +543,10 @@ func (c *Canal) prepareSyncer() error {
 			return event.DecodeData(pos, data)
 		},
 	}
+}
 
+func (c *Canal) prepareSyncer() error {
+	cfg := c.baseSyncerConfig()
 	if strings.Contains(c.cfg.Addr, "/") {
 		cfg.Host = c.cfg.Addr
 	} else {

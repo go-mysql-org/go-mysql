@@ -202,6 +202,9 @@ Canal is a package that can sync your MySQL into everywhere, like Redis, Elastic
 
 First, canal will dump your MySQL data then sync changed data using binlog incrementally.
 
+To [limit queued binlog events by size](#limiting-queued-events), set
+`canal.Config.EventCacheBytes` (`event_cache_bytes` in TOML).
+
 You must use ROW format for binlog, full binlog row image is preferred, because we may meet some errors when primary key changed in update for minimal or noblob row image.
 
 A simple example:

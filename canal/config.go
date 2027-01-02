@@ -113,6 +113,11 @@ type Config struct {
 	// if you table contain large columns, you can decrease this value to avoid OOM.
 	EventCacheCount int
 
+	// EventCacheBytes limits the total capacity of queued raw and decompressed
+	// event buffers. A single oversized event can be queued on its own.
+	// Non-positive values disable the byte limit.
+	EventCacheBytes int `toml:"event_cache_bytes"`
+
 	// FillZeroLogPos enables dynamic LogPos calculation for MariaDB.
 	// When enabled, automatically adds BINLOG_SEND_ANNOTATE_ROWS_EVENT flag
 	// to ensure correct position calculation in MariaDB 11.4+.
