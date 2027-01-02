@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/client"
@@ -243,6 +244,7 @@ func (ci Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 	}
 
 	contexts := make(chan context.Context)
+	st := &state{contexts: contexts, conn: c, useStdLibErrors: retries}
 	go func() {
 		ctx := context.Background()
 		for {
@@ -250,10 +252,8 @@ func (ci Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 			select {
 			case <-ctx.Done():
 				ctx = context.Background()
-				// Interrupt the in-flight I/O by closing only the transport.
-				// packet.Conn.Close also resets the packet sequence, which is
-				// owned by the goroutine running the operation.
-				_ = c.Conn.Conn.Close()
+				// Interrupt the in-flight I/O.
+				st.invalidate()
 			case ctx, ok = <-contexts:
 				if !ok {
 					return
@@ -265,12 +265,9 @@ func (ci Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 	// if retries are 'on' then return sqldriver.ErrBadConn which will trigger up to 3
 	// retries by the database/sql package. If retries are 'off' then we'll return
 	// the native go-mysql-org/go-mysql 'mysql.ErrBadConn' erorr which will prevent a retry.
-	// In this case the sqldriver.Validator interface is implemented and will return
+	// In both cases the sqldriver.Validator interface is implemented and will return
 	// false for IsValid() signaling the connection is bad and should be discarded.
-	return &Conn{
-		Conn:  c,
-		state: &state{contexts: contexts, valid: true, useStdLibErrors: retries},
-	}, nil
+	return &Conn{Conn: c, state: st}, nil
 }
 
 func (d driver) OpenConnector(name string) (sqldriver.Connector, error) {
@@ -285,7 +282,10 @@ type CheckNamedValueFunc func(*sqldriver.NamedValue) error
 
 type state struct {
 	contexts chan context.Context
-	valid    bool
+	conn     *client.Conn
+	// set once the connection must not be used again, and never cleared. The
+	// goroutine that watches the context sets it too.
+	invalid atomic.Bool
 	// when true, the driver connection will return ErrBadConn from the golang Standard Library
 	useStdLibErrors bool
 }
@@ -302,6 +302,25 @@ func (s *state) Close() {
 		close(s.contexts)
 		s.contexts = nil
 	}
+}
+
+// invalidate closes the connection and makes database/sql discard it.
+func (s *state) invalidate() {
+	s.invalid.Store(true)
+	// Close only the transport. packet.Conn.Close also resets the packet
+	// sequence, which is owned by the goroutine running the operation.
+	_ = s.conn.Conn.Conn.Close()
+}
+
+// checkBadConn invalidates the connection if err is mysql.ErrBadConn, and
+// reports whether it is. The reply may still arrive after such an error, and
+// the next statement would take it for its own.
+func (s *state) checkBadConn(err error) bool {
+	if !mysql.ErrorEqual(err, mysql.ErrBadConn) {
+		return false
+	}
+	s.invalidate()
+	return true
 }
 
 type Conn struct {
@@ -331,12 +350,13 @@ func (c *Conn) CheckNamedValue(nv *sqldriver.NamedValue) error {
 }
 
 func (c *Conn) IsValid() bool {
-	return c.state.valid
+	return !c.state.invalid.Load()
 }
 
 func (c *Conn) Ping(ctx context.Context) error {
 	defer c.watchCtx(ctx)()
 	if err := c.Conn.Ping(); err != nil {
+		c.state.checkBadConn(err)
 		if err == context.DeadlineExceeded || err == context.Canceled {
 			return err
 		}
@@ -348,6 +368,7 @@ func (c *Conn) Ping(ctx context.Context) error {
 func (c *Conn) Prepare(query string) (sqldriver.Stmt, error) {
 	st, err := c.Conn.Prepare(query)
 	if err != nil {
+		c.state.checkBadConn(err)
 		return nil, errors.Trace(err)
 	}
 
@@ -361,16 +382,21 @@ func (c *Conn) PrepareContext(ctx context.Context, query string) (sqldriver.Stmt
 
 func (c *Conn) Close() error {
 	c.state.Close()
+	if c.state.invalid.Load() {
+		// invalidate has closed it already.
+		return nil
+	}
 	return c.Conn.Close()
 }
 
 func (c *Conn) Begin() (sqldriver.Tx, error) {
 	err := c.Conn.Begin()
 	if err != nil {
+		c.state.checkBadConn(err)
 		return nil, errors.Trace(err)
 	}
 
-	return &tx{c.Conn}, nil
+	return &tx{Conn: c.Conn, state: c.state}, nil
 }
 
 var isolationLevelTransactionIsolation = map[sql.IsolationLevel]string{
@@ -391,9 +417,10 @@ func (c *Conn) BeginTx(ctx context.Context, opts sqldriver.TxOptions) (sqldriver
 	}
 	err := c.Conn.BeginTx(opts.ReadOnly, txIsolation)
 	if err != nil {
+		c.state.checkBadConn(err)
 		return nil, errors.Trace(err)
 	}
-	return &tx{c.Conn}, nil
+	return &tx{Conn: c.Conn, state: c.state}, nil
 }
 
 func buildArgs(args []sqldriver.Value) []any {
@@ -417,15 +444,9 @@ func buildNamedArgs(args []sqldriver.NamedValue) []any {
 }
 
 func (s *state) replyError(err error) error {
-	isBadConnection := mysql.ErrorEqual(err, mysql.ErrBadConn)
-
-	if s.useStdLibErrors && isBadConnection {
+	if s.checkBadConn(err) && s.useStdLibErrors {
 		return sqldriver.ErrBadConn
 	}
-	// if we have a bad connection, this mark the state of this connection as not valid
-	// do the database/sql package can discard it instead of placing it back in the
-	// sql.DB pool.
-	s.valid = !isBadConnection
 	return errors.Trace(err)
 }
 
@@ -477,7 +498,13 @@ func (s *stmt) watchCtx(ctx context.Context) func() {
 }
 
 func (s *stmt) Close() error {
-	return s.Stmt.Close()
+	if s.connectionState.invalid.Load() {
+		// The server has dropped the statement together with the connection.
+		return nil
+	}
+	err := s.Stmt.Close()
+	s.connectionState.checkBadConn(err)
+	return err
 }
 
 func (s *stmt) NumInput() int {
@@ -526,14 +553,19 @@ func (s *stmt) QueryContext(ctx context.Context, args []sqldriver.NamedValue) (s
 
 type tx struct {
 	*client.Conn
+	state *state
 }
 
 func (t *tx) Commit() error {
-	return t.Conn.Commit()
+	err := t.Conn.Commit()
+	t.state.checkBadConn(err)
+	return err
 }
 
 func (t *tx) Rollback() error {
-	return t.Conn.Rollback()
+	err := t.Conn.Rollback()
+	t.state.checkBadConn(err)
+	return err
 }
 
 type result struct {
