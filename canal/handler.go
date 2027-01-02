@@ -32,8 +32,9 @@ type EventHandler interface {
 // UnparsedQueryHandler is optional. If the EventHandler also implements it,
 // canal passes each QueryEvent its SQL parser cannot parse to OnUnparsedQuery
 // instead of skipping the event.
-// Canal does not know which tables such a statement changes, so it does not call
-// OnTableChanged or clear the table cache; call ClearTableCache if needed.
+// Canal does not call OnTableChanged for such a statement. If it is an ALTER TABLE
+// or CREATE TABLE, canal clears the cache of that table before it calls
+// OnUnparsedQuery; call ClearTableCache for other tables if needed.
 type UnparsedQueryHandler interface {
 	OnUnparsedQuery(header *replication.EventHeader, nextPos mysql.Position, queryEvent *replication.QueryEvent, parseErr error) error
 }

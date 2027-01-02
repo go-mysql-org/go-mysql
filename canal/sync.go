@@ -3,6 +3,8 @@ package canal
 import (
 	"context"
 	"log/slog"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -149,6 +151,12 @@ func (c *Canal) handleEvent(ev *replication.BinlogEvent) error {
 	case *replication.QueryEvent:
 		stmts, _, err := c.parser.Parse(string(e.Query), "", "")
 		if err != nil {
+			if db, table, ok := findAlteredTable(string(e.Query)); ok {
+				if db == "" {
+					db = string(e.Schema)
+				}
+				c.ClearTableCache([]byte(db), []byte(table))
+			}
 			if h, ok := c.eventHandler.(UnparsedQueryHandler); ok {
 				return errors.Trace(h.OnUnparsedQuery(ev.Header, pos, e, err))
 			}
@@ -255,6 +263,48 @@ func parseStmt(stmt ast.StmtNode) (ns []*node) {
 		ns = []*node{n}
 	}
 	return ns
+}
+
+const identifierExp = "(`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[\\w$\\x{80}-\\x{10FFFF}]+)"
+
+var (
+	// commentExp matches comments, the start and end of executable comments such
+	// as /*!50100 ... */, and quoted text, which can look like a comment.
+	commentExp = regexp.MustCompile("`[^`]*`|\"[^\"]*\"|'[^']*'" +
+		`|/\*M?!\d*|/\*(?:[^*]|\*+[^*/])*\*+/|\*/|#[^\n]*|--(?:[ \t\r][^\n]*|\n|$)`)
+
+	// alterTableExp matches the start of an ALTER TABLE or CREATE TABLE statement
+	// without comments, including MariaDB syntax such as ALTER ONLINE TABLE,
+	// CREATE OR REPLACE TABLE and SET STATEMENT ... FOR ALTER TABLE.
+	alterTableExp = regexp.MustCompile(`(?is)^\s*(?:SET\s+STATEMENT\s.+?\sFOR\s+)?` +
+		`(?:ALTER|CREATE)\s+(?:\w+\s+){0,3}TABLE\b\s*(?:IF\s+(?:NOT\s+)?EXISTS\b\s*)?` +
+		identifierExp + `(?:\s*\.\s*` + identifierExp + `)?`)
+)
+
+// findAlteredTable returns the table whose columns can be changed by a statement
+// that the parser does not understand. The db is empty if the statement has none.
+func findAlteredTable(query string) (db, table string, ok bool) {
+	query = commentExp.ReplaceAllStringFunc(query, func(s string) string {
+		if strings.ContainsAny(s[:1], "`\"'") {
+			return s
+		}
+		return " "
+	})
+	m := alterTableExp.FindStringSubmatch(query)
+	if m == nil {
+		return "", "", false
+	}
+	if m[2] == "" {
+		return "", unquoteIdentifier(m[1]), true
+	}
+	return unquoteIdentifier(m[1]), unquoteIdentifier(m[2]), true
+}
+
+func unquoteIdentifier(s string) string {
+	if q := s[:1]; q == "`" || q == `"` {
+		return strings.ReplaceAll(s[1:len(s)-1], q+q, q)
+	}
+	return s
 }
 
 func (c *Canal) updateTable(header *replication.EventHeader, db, table string) (err error) {
