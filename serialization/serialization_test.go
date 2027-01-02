@@ -209,6 +209,36 @@ func TestDecodeVar(t *testing.T) {
 			uint64(1739270369410361),
 			"",
 		},
+		{
+			// 9-byte form: first byte 0xff signals the value is stored
+			// unshifted in the following 8 little-endian bytes.
+			// unsigned integer, 2^56 (smallest value needing 9 bytes)
+			[]byte{0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01},
+			true,
+			uint64(72057594037927936),
+			"",
+		},
+		{
+			// unsigned integer, math.MaxUint64
+			[]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+			true,
+			uint64(18446744073709551615),
+			"",
+		},
+		{
+			// signed integer, math.MaxInt64 (zigzag-encoded, needs 9 bytes)
+			[]byte{0xff, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+			false,
+			int64(9223372036854775807),
+			"",
+		},
+		{
+			// signed integer, math.MinInt64 (zigzag-encoded, needs 9 bytes)
+			[]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+			false,
+			int64(-9223372036854775808),
+			"",
+		},
 	}
 
 	for _, tc := range testcases {
