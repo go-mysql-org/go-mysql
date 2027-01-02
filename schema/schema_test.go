@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/client"
 	_ "github.com/go-mysql-org/go-mysql/driver"
+	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/test_util"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -172,6 +173,41 @@ func (s *schemaTestSuite) TestSchemaColumnExtraFlags() {
 	}
 
 	taSQLDb, err := NewTableFromSqlDB(s.sqlDB, *schema, "schema_column_extra_flags_test")
+	require.NoError(s.T(), err)
+
+	require.Equal(s.T(), ta, taSQLDb)
+}
+
+func (s *schemaTestSuite) TestSchemaInvisibleColumns() {
+	_, err := s.conn.Execute(`DROP TABLE IF EXISTS schema_invisible_columns_test`)
+	require.NoError(s.T(), err)
+
+	_, err = s.conn.Execute(`
+        CREATE TABLE schema_invisible_columns_test (
+            id INT NOT NULL AUTO_INCREMENT INVISIBLE,
+            a INT,
+            v INT GENERATED ALWAYS AS (a + 1) VIRTUAL INVISIBLE,
+            st INT GENERATED ALWAYS AS (a + 2) STORED INVISIBLE,
+            PRIMARY KEY (id)
+        ) ENGINE = INNODB;
+    `)
+	if err != nil {
+		// Servers without invisible columns reject the INVISIBLE keyword.
+		var myErr *mysql.MyError
+		require.ErrorAs(s.T(), err, &myErr)
+		require.Equal(s.T(), uint16(mysql.ER_PARSE_ERROR), myErr.Code)
+		s.T().Skipf("invisible columns are not supported by this server: %v", err)
+	}
+
+	ta, err := NewTable(s.conn, *schema, "schema_invisible_columns_test")
+	require.NoError(s.T(), err)
+
+	require.Len(s.T(), ta.Columns, 4)
+	require.True(s.T(), ta.Columns[0].IsAuto)
+	require.True(s.T(), ta.Columns[2].IsVirtual)
+	require.True(s.T(), ta.Columns[3].IsStored)
+
+	taSQLDb, err := NewTableFromSqlDB(s.sqlDB, *schema, "schema_invisible_columns_test")
 	require.NoError(s.T(), err)
 
 	require.Equal(s.T(), ta, taSQLDb)
@@ -434,5 +470,35 @@ func (s *schemaTestSuite) TestVisibleFieldInSchema() {
 
 	for _, idx := range taSQLDb.Indexes {
 		require.True(s.T(), idx.Visible, "Index %s should be visible by default (SQL DB)", idx.Name)
+	}
+}
+
+func TestAddColumnExtra(t *testing.T) {
+	tests := []struct {
+		extra                       string
+		isAuto, isVirtual, isStored bool
+	}{
+		{extra: ""},
+		{extra: "INVISIBLE"},
+		{extra: "DEFAULT_GENERATED"},
+		{extra: "auto_increment", isAuto: true},
+		{extra: "auto_increment INVISIBLE", isAuto: true},  // MySQL
+		{extra: "auto_increment, INVISIBLE", isAuto: true}, // MariaDB
+		{extra: "VIRTUAL GENERATED", isVirtual: true},
+		{extra: "VIRTUAL GENERATED INVISIBLE", isVirtual: true},
+		{extra: "STORED GENERATED", isStored: true},
+		{extra: "STORED GENERATED INVISIBLE", isStored: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.extra, func(t *testing.T) {
+			ta := &Table{}
+			ta.AddColumn("c", "int", "", tt.extra)
+
+			col := ta.Columns[0]
+			require.Equal(t, tt.isAuto, col.IsAuto)
+			require.Equal(t, tt.isVirtual, col.IsVirtual)
+			require.Equal(t, tt.isStored, col.IsStored)
+		})
 	}
 }

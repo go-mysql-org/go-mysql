@@ -143,12 +143,13 @@ func (ta *Table) AddColumn(name string, columnType string, collation string, ext
 	}
 
 	normalizedExtra := strings.ToLower(extra)
-	switch normalizedExtra {
-	case "auto_increment":
+	// Extra can hold more than one attribute, for example "auto_increment INVISIBLE".
+	switch {
+	case strings.Contains(normalizedExtra, "auto_increment"):
 		ta.Columns[index].IsAuto = true
-	case "virtual generated":
+	case strings.Contains(normalizedExtra, "virtual generated"):
 		ta.Columns[index].IsVirtual = true
-	case "stored generated":
+	case strings.Contains(normalizedExtra, "stored generated"):
 		ta.Columns[index].IsStored = true
 	}
 
